@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
@@ -92,19 +93,32 @@ REXCVAR_DEFINE_STRING(skate3_dlc_root, "", "Skate 3",
                       "Directory containing Skate 3 DLC package files");
 REXCVAR_DEFINE_BOOL(skate3_auto_install_dlc, true, "Skate 3",
                     "Install DLC package files found in configured DLC folders");
-REXCVAR_DEFINE_BOOL(skate3_ultrawide, false, "Skate 3",
-                    "Ultrawide display support: the native renderer draws true widescreen "
-                    "frames at the host display aspect (requires the native renderer; the "
-                    "emulated fallback presents 16:9 pillarboxed)")
+REXCVAR_DEFINE_BOOL(skate3_match_display, false, "Skate 3",
+                    "Match the display aspect: the native renderer draws the world at the "
+                    "host display aspect, wider (Hor+) or taller (Vert+) than 16:9 "
+                    "(requires the native renderer; the emulated fallback presents 16:9 "
+                    "boxed)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_DOUBLE(skate3_field_of_view, 60.0, "Skate 3",
                       "Gameplay camera field of view in degrees")
     .range(40.0, 120.0);
-REXCVAR_DEFINE_BOOL(skate3_ultrawide_widen_game_frustum, true, "Skate 3",
-                    "Widen the game-side main-world cull frustum to match the ultrawide view");
-REXCVAR_DEFINE_DOUBLE(skate3_ultrawide_target_aspect, 0.0, "Skate 3",
-                      "Ultrawide display aspect (0 = derive from the host display at boot)")
+REXCVAR_DEFINE_BOOL(skate3_widen_game_frustum, true, "Skate 3",
+                    "Widen the game-side main-world cull frustum to match a wider or taller "
+                    "display (skate3_match_display)");
+REXCVAR_DEFINE_DOUBLE(skate3_display_aspect, 0.0, "Skate 3",
+                      "Display aspect for skate3_match_display, 1.0 to 8.0 (0 = derive from the "
+                      "host display at boot; Linux fullscreen cannot derive it, set it here)")
     .range(0.0, 8.0);
+// Deprecated names from when the mode only widened the picture. They are
+// read once when settings load and copied to the new names (see
+// MigrateDeprecatedDisplayCvars); nothing else reads them.
+REXCVAR_DEFINE_BOOL(skate3_ultrawide, false, "Skate 3", "Deprecated: use skate3_match_display")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(skate3_ultrawide_target_aspect, 0.0, "Skate 3",
+                      "Deprecated: use skate3_display_aspect")
+    .range(0.0, 8.0);
+REXCVAR_DEFINE_BOOL(skate3_ultrawide_widen_game_frustum, true, "Skate 3",
+                    "Deprecated: use skate3_widen_game_frustum");
 
 namespace {
 
@@ -189,6 +203,15 @@ constexpr std::string_view kDlcDirectoryName = "dlc";
 constexpr std::string_view kSavesDirectoryName = "saves";
 constexpr double kSixteenNineAspect = 16.0 / 9.0;
 constexpr double kUltrawideAspectEpsilon = 0.01;
+// Narrowest supported display aspect (square). Taller shapes would shrink
+// the letterboxed 16:9 HUD band below usefulness.
+constexpr double kMinTargetAspect = 1.0;
+constexpr double kMaxTargetAspect = 8.0;
+
+// A usable aspect that differs from 16:9: wider (ultrawide) or taller.
+bool IsReshapedAspect(double aspect) {
+  return aspect > 0.0 && std::abs(aspect - kSixteenNineAspect) > kUltrawideAspectEpsilon;
+}
 
 struct DisplaySize {
   int32_t width = 0;
@@ -263,34 +286,35 @@ std::optional<DisplaySize> ResolveUltrawideTargetDisplaySize() {
 }
 
 void ApplyUltrawideVideoDefaults() {
-  if (!REXCVAR_GET(skate3_ultrawide)) {
+  if (!REXCVAR_GET(skate3_match_display)) {
     return;
   }
 
   // Explicitly configured aspect wins; otherwise derive it from the
   // fullscreen monitor (or a configured window size) once at boot.
-  double target_aspect = rex::cvar::HasNonDefaultValue("skate3_ultrawide_target_aspect")
-                             ? REXCVAR_GET(skate3_ultrawide_target_aspect)
+  double target_aspect = rex::cvar::HasNonDefaultValue("skate3_display_aspect")
+                             ? REXCVAR_GET(skate3_display_aspect)
                              : 0.0;
-  if (target_aspect <= kSixteenNineAspect + kUltrawideAspectEpsilon) {
+  if (!IsReshapedAspect(target_aspect)) {
     const std::optional<DisplaySize> target_size = ResolveUltrawideTargetDisplaySize();
     if (!target_size || target_size->width <= 0 || target_size->height <= 0) {
       return;
     }
     target_aspect =
         static_cast<double>(target_size->width) / static_cast<double>(target_size->height);
-    if (target_aspect <= kSixteenNineAspect + kUltrawideAspectEpsilon) {
+    if (!IsReshapedAspect(target_aspect)) {
       return;
     }
-    rex::cvar::SetFlagByName("skate3_ultrawide_target_aspect", std::to_string(target_aspect));
   }
+  target_aspect = std::clamp(target_aspect, kMinTargetAspect, kMaxTargetAspect);
+  rex::cvar::SetFlagByName("skate3_display_aspect", std::to_string(target_aspect));
 
-  // The native renderer draws true wide frames at this aspect (wide guest
-  // output + Hor+ projection + centered 2D band). Emulated fallback frames
-  // keep the 16:9 guest output and present pillarboxed via the letterbox
-  // default below.
-  rex::graphics::SetNativeGuestOutputWideAspect(
-      std::clamp(target_aspect, kSixteenNineAspect, 8.0));
+  // The native renderer draws true frames at this aspect: a wider one gets
+  // a wide guest output + Hor+ projection + pillarboxed 2D band; a taller
+  // one gets a tall guest output + Vert+ projection + letterboxed 2D band.
+  // Emulated fallback frames keep the 16:9 guest output and present
+  // boxed via the letterbox default below.
+  rex::graphics::SetNativeGuestOutputWideAspect(target_aspect);
 
   if (!rex::cvar::HasNonDefaultValue("present_letterbox")) {
     rex::cvar::SetFlagByName("present_letterbox", "true");
@@ -412,10 +436,55 @@ void ApplyFirstRunVideoDefaults(const std::filesystem::path& settings_path,
   rex::cvar::SetFlagByName("draw_resolution_scale_y", scale);
 }
 
+// A cvar counts as set when settings.toml contains it, or when it differs
+// from its default (for example from the command line). The file test
+// matters: a saved new value equal to the default must still win over a
+// deprecated key.
+bool CvarIsSet(const toml::table* settings, std::string_view name) {
+  return (settings != nullptr && settings->contains(name)) ||
+         rex::cvar::HasNonDefaultValue(name);
+}
+
+// Copies a deprecated cvar to its new name. The new name wins when both are
+// set.
+void MigrateDeprecatedCvar(const toml::table* settings, std::string_view old_name,
+                           std::string_view new_name, std::string_view value) {
+  if (!CvarIsSet(settings, old_name)) {
+    return;
+  }
+  if (CvarIsSet(settings, new_name)) {
+    REXLOG_WARN("{} is deprecated and ignored because {} is set; remove it", old_name,
+                new_name);
+    return;
+  }
+  REXLOG_WARN("{} is deprecated; use {}", old_name, new_name);
+  rex::cvar::SetFlagByName(new_name, value);
+}
+
+void MigrateDeprecatedDisplayCvars(const std::filesystem::path& settings_path) {
+  std::optional<toml::table> settings;
+  if (std::filesystem::exists(settings_path)) {
+    try {
+      settings = toml::parse_file(settings_path.string());
+    } catch (const toml::parse_error&) {
+      // LoadConfig already reported the file; fall back to the defaults test.
+    }
+  }
+  const toml::table* table = settings ? &*settings : nullptr;
+  MigrateDeprecatedCvar(table, "skate3_ultrawide", "skate3_match_display",
+                        REXCVAR_GET(skate3_ultrawide) ? "true" : "false");
+  MigrateDeprecatedCvar(table, "skate3_ultrawide_target_aspect", "skate3_display_aspect",
+                        std::to_string(REXCVAR_GET(skate3_ultrawide_target_aspect)));
+  MigrateDeprecatedCvar(table, "skate3_ultrawide_widen_game_frustum",
+                        "skate3_widen_game_frustum",
+                        REXCVAR_GET(skate3_ultrawide_widen_game_frustum) ? "true" : "false");
+}
+
 void LoadAndNormalizeSimpleSettings(const std::filesystem::path& settings_path,
                                     const std::filesystem::path& developer_config_path) {
   if (std::filesystem::exists(settings_path)) {
     rex::cvar::LoadConfig(settings_path);
+    MigrateDeprecatedDisplayCvars(settings_path);
   } else {
     ApplyFirstRunVideoDefaults(settings_path, developer_config_path);
   }

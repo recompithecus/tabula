@@ -8255,40 +8255,57 @@ static void ApplySunOverride(FrameScene& scene) {
   }
 }
 
-// Hor+ ultrawide: clip-space X scale that widens the game's screen-shaped
-// projection to the wide guest-output aspect (see the SDK's
-// ApplyNativeGuestOutputWideAspect). 1.0 while the output is not wide. The
-// projection aspect is read off the matrix itself (|m11/m00|) so the FOV
-// override and freecam zoom compose naturally.
-float WideOutputHorScale(const float proj[16]) {
-  const double wide_aspect = rex::graphics::GetNativeGuestOutputWideAspect();
-  if (wide_aspect <= 0.0 || !rex::graphics::IsNativeGuestOutputActive()) {
-    return 1.0f;
+// Clip-space scales that reshape the game's screen-shaped projection to the
+// guest-output aspect (see the SDK's ApplyNativeGuestOutputWideAspect).
+// Hor+ (wider output): x < 1, the vertical view is kept. Vert+ (taller
+// output): y < 1, the horizontal view is kept. Both 1.0 while the output
+// keeps the game's aspect. The projection aspect is read off the matrix
+// itself (|m11/m00|) so the FOV override and freecam zoom compose naturally.
+struct OutputClipScale {
+  float x = 1.0f;
+  float y = 1.0f;
+  // The smaller axis scale: frustum guards that test both axes with one
+  // margin divide by it, which covers the reshaped axis (and over-includes
+  // a little on the other, which is safe).
+  float Min() const { return std::min(x, y); }
+};
+
+OutputClipScale WideOutputClipScale(const float proj[16]) {
+  const double out_aspect = rex::graphics::GetNativeGuestOutputWideAspect();
+  if (out_aspect <= 0.0 || !rex::graphics::IsNativeGuestOutputActive()) {
+    return {};
   }
   const float m00 = std::fabs(proj[0]);
   const float m11 = std::fabs(proj[5]);
   if (!(m00 > 1e-6f) || !(m11 > 1e-6f)) {
-    return 1.0f;
+    return {};
   }
   const double base_aspect = double(m11) / double(m00);
-  if (wide_aspect <= base_aspect + 0.01) {
-    return 1.0f;
+  if (out_aspect > base_aspect + 0.01) {
+    return {float(base_aspect / out_aspect), 1.0f};
   }
-  return float(base_aspect / wide_aspect);
+  if (out_aspect < base_aspect - 0.01) {
+    return {1.0f, float(out_aspect / base_aspect)};
+  }
+  return {};
 }
 
-// Applies the Hor+ scale to the published camera: column 0 of the row-vector
-// projection and view*proj (clip.x = dot(v, column 0)). Every consumer (draw
-// MVPs, post-pass unprojection, splines, frustum tests) reads these published
-// matrices, so the frame stays self-consistent, exactly as if the game camera
-// itself had the wide aspect.
-void WidenPublishedCamera(FrameScene& scene, float scale) {
-  if (scale == 1.0f) {
-    return;
-  }
+// Applies the clip scale to the published camera: column 0 (clip.x) and
+// column 1 (clip.y) of the row-vector projection and view*proj (clip.x =
+// dot(v, column 0)). Every consumer (draw MVPs, post-pass unprojection,
+// splines, frustum tests) reads these published matrices, so the frame stays
+// self-consistent, exactly as if the game camera itself had the output's
+// aspect.
+void WidenPublishedCamera(FrameScene& scene, OutputClipScale scale) {
   for (int r = 0; r < 4; ++r) {
-    scene.proj[r * 4 + 0] *= scale;
-    scene.view_proj[r * 4 + 0] *= scale;
+    if (scale.x != 1.0f) {
+      scene.proj[r * 4 + 0] *= scale.x;
+      scene.view_proj[r * 4 + 0] *= scale.x;
+    }
+    if (scale.y != 1.0f) {
+      scene.proj[r * 4 + 1] *= scale.y;
+      scene.view_proj[r * 4 + 1] *= scale.y;
+    }
   }
 }
 
@@ -9778,11 +9795,12 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
 
-  // Hor+ ultrawide scale for this frame's camera (1.0 when the output is not
-  // wide). The matrices are widened after the camera overrides below; the
-  // retention frustum guards divide by it here so their tests already match
-  // the frame's real (wider) view.
-  const float wide_hor_scale = WideOutputHorScale(scene.proj);
+  // Hor+/Vert+ clip scale for this frame's camera (1.0 when the output keeps
+  // the game's aspect). The matrices are reshaped after the camera overrides
+  // below; the retention frustum guards divide by it here so their tests
+  // already match the frame's real (wider or taller) view.
+  const OutputClipScale wide_clip_scale = WideOutputClipScale(scene.proj);
+  const float wide_guard_scale = wide_clip_scale.Min();
 
   // Off-screen retention (see g_retained_items): re-append statics the game
   // view-culled this frame while the trailing rendered pose can still see
@@ -9843,14 +9861,14 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       // it. The 0.97 margin shrinks the tested frustum so bounds poking
       // just inside an edge still count as view-culled.
       if (now - r.last_seen > kRetainTtlFrames ||
-          !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_hor_scale)) {
+          !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_guard_scale)) {
         rit = g_retained_items.erase(rit);
         continue;
       }
       // Draw it only if the RENDERED pose can actually see it (widened
       // frustum: only clearly-outside skips); after a fast 180 the trail
       // behind the camera stays retained but costs nothing.
-      if (!ItemOutsideFrustum(r.item, scene.view_proj, 1.05f / wide_hor_scale)) {
+      if (!ItemOutsideFrustum(r.item, scene.view_proj, 1.05f / wide_guard_scale)) {
         scene.items.push_back(r.item);
         ++retain_appended;
       }
@@ -10053,7 +10071,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   // Hor+ ultrawide: widen the published camera to the wide output aspect.
   // Applied after every camera override (smoothing, synthetic pan, freecam)
   // so it survives their view_proj/proj rewrites.
-  WidenPublishedCamera(scene, wide_hor_scale);
+  WidenPublishedCamera(scene, wide_clip_scale);
 
   // Publish the frame's captured fog rows and re-arm the OnDrawDone capture
   // (keyed to this frame's camera) for the next frame.

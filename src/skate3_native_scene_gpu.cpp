@@ -10979,6 +10979,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       float(context.guest_output_width) / float(context.guest_output_height);
   const float wide_2d_scale =
       out_aspect2d > (16.0f / 9.0f) * 1.01f ? (16.0f / 9.0f) / out_aspect2d : 1.0f;
+  // Vert+ (taller output): the same idea on Y. Clip-space Y is scaled so the
+  // 16:9 stream lands in a letterboxed band, and the photo grab crops it.
+  // The VS edge snap stays at +-1 on Y (no shader change), so band-edge
+  // art is not snapped; at worst a sub-pixel fringe at the band edge.
+  const float tall_2d_scale =
+      out_aspect2d < (16.0f / 9.0f) / 1.01f ? out_aspect2d / (16.0f / 9.0f) : 1.0f;
 
   cmd->ProfileRegion(nrhi::ProfileStage::k2d);
 
@@ -11093,15 +11099,15 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
         cmd->SetPipeline(g_r.pso_blur_down);
         // Source UV rect (second register): the centered 16:9 band on a
-        // wide output; the guest screenshot raster is 16:9.
+        // wide or tall output; the guest screenshot raster is 16:9.
         const float grab_consts[8] = {1.0f / float(context.guest_output_width),
                                       1.0f / float(context.guest_output_height),
                                       0.0f,
                                       0.0f,
                                       wide_2d_scale,
-                                      1.0f,
+                                      tall_2d_scale,
                                       (1.0f - wide_2d_scale) * 0.5f,
-                                      0.0f};
+                                      (1.0f - tall_2d_scale) * 0.5f};
         cmd->SetRootConstants(0, 8, grab_consts, 0);
         cmd->SetTexture(1, g_r.output_srv_slot);
         cmd->Draw(3, 0);
@@ -11302,6 +11308,13 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           constants[1] *= wide_2d_scale;
           constants[2] *= wide_2d_scale;
           constants[3] *= wide_2d_scale;
+        }
+        // Tall output: the clip.y row (c1), same centering on Y.
+        if (tall_2d_scale != 1.0f) {
+          constants[4] *= tall_2d_scale;
+          constants[5] *= tall_2d_scale;
+          constants[6] *= tall_2d_scale;
+          constants[7] *= tall_2d_scale;
         }
         // 2D ortho draws have no translation row in the projection (c3 ==
         // (0,0,0,1)); perspective view-proj rows do. Half-pixel applies to
