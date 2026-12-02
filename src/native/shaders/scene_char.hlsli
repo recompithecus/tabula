@@ -1,3 +1,22 @@
+float HairWorldShadow(float3 wp) {
+  if (overlay.w < 0.5) return 1.0;
+
+  const int kHairShadowSize = 512;
+  float4 p = float4(wp, 1.0);
+  float2 uv = float2(dot(p, ch_sh[0]) * 0.5 + 0.5,
+                     dot(p, ch_sh[1]) * -0.5 + 0.5);
+  float depth = dot(p, ch_sh[2]);
+  float2 st = uv * kHairShadowSize - 0.5;
+  int2 base = int2(floor(st));
+  float4 taps;
+  taps.x = normal_map.Load(int3(clamp(base, 0, kHairShadowSize - 1), 0)).x >= depth;
+  taps.y = normal_map.Load(int3(clamp(base + int2(1, 0), 0, kHairShadowSize - 1), 0)).x >= depth;
+  taps.z = normal_map.Load(int3(clamp(base + int2(0, 1), 0, kHairShadowSize - 1), 0)).x >= depth;
+  taps.w = normal_map.Load(int3(clamp(base + int2(1, 1), 0, kHairShadowSize - 1), 0)).x >= depth;
+  float2 f = frac(st);
+  return lerp(lerp(taps.x, taps.y, f.x), lerp(taps.z, taps.w, f.x), f.y);
+}
+
 // Character families: the game's own lighting in LINEAR space (diffuse is
 // gamma -> square it), then the exact tone chain from the disassembly and
 // the postfx uber's 1.41 scene multiplier (which the empirical world
@@ -43,14 +62,17 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     // map = the emulated car).
     float3 vn = cn;
     if (overlay.z > 0.5) {
-      float2 nm = macro.Sample(smp, i.uv).rg * 2.0 - 1.0;
-      float3 dp1 = ddx(i.rpos), dp2 = ddy(i.rpos);
-      float2 du1 = ddx(i.uv), du2 = ddy(i.uv);
-      float3 dp2p = cross(dp2, cn), dp1p = cross(cn, dp1);
-      float3 tt = dp2p * du1.x + dp1p * du2.x;
-      float3 bb = dp2p * du1.y + dp1p * du2.y;
-      float im = rsqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-12));
-      vn = normalize(nm.x * tt * im + nm.y * bb * im +
+      // DXT5nm (overlay.w, from the resolved format) uses AG, the channels
+      // vehicle_defaultPS reads; a DXN map keeps RG.
+      float4 normal_sample = macro.Sample(smp, i.uv);
+      float2 nm = (overlay.w > 0.5 ? normal_sample.ag : normal_sample.rg) * 2.0 - 1.0;
+      // Use the calibrated screen tangent frame every other family uses
+      // (negated U axis, raw V axis): the old unnegated frame ran the map's
+      // x tilt backwards and lit baked panel curvature as dark blotches on
+      // hoods and doors.
+      float3 tt, bb;
+      ScreenTangentFrame(cn, i.rpos, i.uv, tt, bb);
+      vn = normalize(nm.x * tt + nm.y * bb +
                      cn * sqrt(saturate(1.0 - dot(nm, nm))));
     }
     float vndl = saturate(dot(vn, ch_light.xyz));
@@ -62,44 +84,89 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     float fres = pow(1.0 - saturate(dot(vn, vd)), max(ch_light.w, 1.0));
     float3 cube = float3(0.0, 0.0, 0.0);
     if (overlay.y > 0.5) {
-      cube = env_cube.Sample(smp, reflect(-vd, vn)).rgb;
+      // vehicle_defaultPS looks the cube up at (R.x, R.y, -R.z), R =
+      // reflect(-V, N): its reflected eye vector has xy negated (c252.y =
+      // -1), the same lookup convention as the world and water families.
+      float3 rv = reflect(-vd, vn);
+      cube = env_cube.Sample(smp, float3(rv.x, rv.y, -rv.z)).rgb;
       cube *= cube;  // the PS consumes the cube squared (linear space)
     }
     // Gloss = the diffuse alpha SQUARED: the ucode squares the whole
     // diffuse fetch (linear-space decode), alpha included; raw alpha
     // over-specs ~5x and mottles the body panels.
     float gloss = fam < 6.5 ? albedo.a * albedo.a : 1.0;
-    lin = sel * (ch_key.rgb * vndl + ch_amb.rgb) +
-          (spec * ch_sh[0].rgb + cube) * fres * gloss;
+    // vehicle_defaultPS / vehicle_glass_defaultPS shadow direct diffuse and
+    // key specular only (ambient and env reflection stay unshadowed):
+    // shadow = min(CSM x (N.L >= 0), max(world shadow, g_CSMSelfBias.w)).
+    float vehicle_shadow = min(
+        SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy) *
+            (dot(vn, ch_light.xyz) >= 0.0 ? 1.0 : 0.0),
+        max(SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy), ch_misc.z));
+    lin = sel * (ch_key.rgb * vndl * vehicle_shadow + ch_amb.rgb) +
+          (spec * ch_sh[0].rgb * vehicle_shadow + cube) * fres * gloss;
     out_a = ch_misc.x;
   } else if (fam > 3.5) {
-    // Hair (cac_hair / defaulthair): key on a wrapped N.L ramp + flat
-    // ambient, fresnel rim tint on a steeper ramp; strand coverage from
-    // the mesh's "alpha" channel at the raw second texcoord (bound at t4)
-    // - alpha-blended in the sorted sub-pass (hair drawn opaque is the
-    // blocky-helmet look).
-    float fres = pow(1.0 - saturate(dot(cn, vd)), max(ch_light.w, 1.0));
-    float3 hl = ch_key.rgb * (saturate(ndl * 0.75 + 0.25) + ch_amb.w) +
-                ch_tintB.rgb * fres * saturate(ndl * 1.75 + 0.25);
-    lin = dlin * hl;
+    float3 ht = i.hair_tangent, hb = i.tanb.xyz;
+    float3 hn = i.nrm;
+    if (i.tanb.w < 0.5) {
+      ScreenTangentFrame(cn, i.rpos, i.uv, ht, hb);
+      hn = cn;
+    }
+    float2 nm = overlay.z > 0.5
+                    ? macro.SampleBias(smp, i.uv, misc.y).ag * 2.0 - 1.0
+                    : float2(0.0, 0.0);
+    float3 mapped = normalize(nm.x * ht + nm.y * hb +
+                              sqrt(abs(1.0 - dot(nm, nm))) * hn);
+    // Hair uses the baked world map, with the material's own shadow floor.
+    float shadow = max(HairWorldShadow(i.rpos + cam_pos.xyz), ch_tintA.w);
+    if (fam < 4.5) {
+      lin = CacHairLight(dlin, mapped, ht, vd, ch_light.xyz, shadow,
+                        ch_amb.w, ch_key.rgb, ch_tintB.rgb, ch_light.w);
+    } else {
+      lin = DefaultHairLight(albedo * albedo, mapped, vd, ch_light.xyz,
+                            shadow, ch_amb.w, float4(ch_key.rgb, ch_rim.w),
+                            ch_ks, ch_rs, ch_rim.rgb, ch_misc.w, ch_tintA.x);
+    }
     out_a = saturate(decal_art.Sample(smp, i.uv2).r * ch_tintB.w);
   } else if (fam > 2.5) {
-    // livingworld pedestrians: the diffuse is a stamp-mask atlas; red
-    // regions recolor with tintA, blue with tintB (judged in linear
-    // space; real-color regions have green above the threshold).
-    // The game's character PSes multiply the key light by the CSM shadow
-    // (tap >= ray = lit); characters are casters themselves, so an extra
-    // receiver bias suppresses self-shadow acne while the body-onto-board
-    // / body-onto-NPC shading survives (the sun-axis depth gap there is
-    // tens of cm). Without this the held skateboard, a big flat surface
-    // that is almost always inside the skater's own shadow, renders
-    // fully sunlit (near-white) against the emulated dark deck.
-    float csm = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy),
-                    SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy));
+    // livingworld pedestrians, exact from livingworld_stamp_defaultPS:
+    // the diffuse is a stamp-mask atlas; red regions recolor with tintA,
+    // blue with tintB (judged in linear space; real-color regions have green
+    // above the threshold). Normal is an RGB tangent-space normal map whose
+    // green channel is also the spec mask (smask = nm.y).
     float3 sel = dlin.g > 0.001225
                      ? dlin
                      : ch_tintA.rgb * dlin.r + ch_tintB.rgb * dlin.b;
-    lin = sel * (ch_key.rgb * ndl * csm + ch_amb.rgb);
+    float3 pn = cn;
+    float smask = 0.0;
+    if (overlay.z > 0.5) {
+      float3 nm = macro.SampleBias(smp, i.uv, misc.y).rgb * 2.0 - 1.0;
+      float3 ptt, pbb;
+      ScreenTangentFrame(cn, i.rpos, i.uv, ptt, pbb);
+      float3 pm = nm.x * ptt + nm.y * pbb + nm.z * cn;
+      pn = dot(pm, pm) > 1e-8 ? normalize(pm) : cn;
+      smask = nm.y;
+    }
+    float pndl_u = dot(pn, ch_light.xyz);
+    float pcsm = SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy) *
+                 (pndl_u >= 0.0 ? 1.0 : 0.0);
+    float psh = min(pcsm, max(SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy),
+                              ch_misc.z));
+    float3 plit = ch_key.rgb * saturate(pndl_u) * psh + ch_amb.rgb;
+    float3 pspec = float3(0.0, 0.0, 0.0);
+    if (ch_ks.w > 0.0) {
+      float fb = 1.0 - saturate(dot(pn, vd));
+      float kfres = pow(max(fb, 1e-6), ch_rim.w);
+      float rfres = pow(max(fb, 1e-6), ch_misc.w);
+      float3 rd = normalize(ch_light.xyz * float3(-1.0, 0.2, -1.0) - vd);
+      plit += ch_rim.rgb * saturate(saturate(dot(pn, rd)) * rfres);
+      float3 kr = ch_light.xyz - 2.0 * pndl_u * pn;
+      float ks = pow(saturate(dot(vd, -kr)), ch_ks.w) * psh;
+      float3 rr = rd - 2.0 * dot(pn, rd) * pn;
+      float rs = pow(saturate(dot(vd, -rr)), ch_rs.w);
+      pspec = saturate((ks * ch_ks.rgb * kfres + rs * ch_rs.rgb * rfres) * smask);
+    }
+    lin = (sel * plit + pspec) * (ch_light.w > 0.25 ? ch_light.w : 1.0);
     // livingworld_stamp_defaultPS ends `max oC0.w, c21.x`: the entity's
     // spawn/distance fade. Only visible when the item is routed to the
     // blended sub-pass (alpha < 1); the opaque pass ignores it.
@@ -134,8 +201,13 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     }
     float vndl_u = dot(vn, ch_light.xyz);
     float vndl = saturate(vndl_u);
-    float csm = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, vn, i.pos.xy),
-                    SampleStaticSun(i.rpos + cam_pos.xyz, vn, i.pos.xy));
+    // ch_amb.b > 0.5 (fam 1 only) = defaultcharacter_light: no shadow receive
+    // and no N.L gate on the key spec (DrawItem::char_noshadow).
+    bool noshadow = fam < 1.5 && ch_amb.b > 0.5;
+    float csm = noshadow
+                    ? 1.0
+                    : min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, vn, i.pos.xy),
+                          SampleStaticSun(i.rpos + cam_pos.xyz, vn, i.pos.xy));
     if (ch_tintA.w > 0.0) {
       dlin *= ch_tintA.rgb;
     }
@@ -164,7 +236,7 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
       lit += saturate(rfres * saturate(dot(vn, rd))) * ch_rim.rgb;
       float3 kr = ch_light.xyz - 2.0 * vndl_u * vn;
       float ks = pow(saturate(dot(vd, -kr)), ch_ks.w) * csm *
-                 (vndl_u >= 0.0 ? 1.0 : 0.0);
+                 (vndl_u >= 0.0 || noshadow ? 1.0 : 0.0);
       float3 rr = rd - 2.0 * dot(vn, rd) * vn;
       float rs = pow(saturate(dot(vd, -rr)), ch_rs.w) * rfres;
       float smask = overlay.w > 2.5 ? decal_art.SampleBias(smp, i.uv, misc.y).r

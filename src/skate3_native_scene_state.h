@@ -37,6 +37,12 @@ inline std::mutex g_scene_mutex;
 // vectors) every frame.
 inline std::shared_ptr<const FrameScene> g_scene;
 inline uint64_t g_generation = 0;
+// Final screen effects have their own publication lifetime. World scene
+// gaps (menus or retained replay frames) must still advance or clear the effect.
+inline std::mutex g_screen_fx_mutex;
+inline FrameScene::ScreenFx g_screen_fx;
+// Guest render thread only, consumed once at every frame boundary.
+inline FrameScene::ScreenFx g_frame_screen_fx;
 // Steady-clock stamp of the last scene publish (BuildFrameScene only
 // publishes when a perspective view submitted this frame). YieldForMenus
 // uses its freshness to tell the in-game pause menu (the world keeps
@@ -324,6 +330,10 @@ inline bool g_oceanrefl_frame_done = false;
 inline float g_scroll_rows[2] = {};
 inline bool g_scroll_have = false;
 inline bool g_scroll_frame_done = false;
+// trafficlight.one / .two lamp state rows (see FrameScene::traffic_rows).
+// Guest render thread only.
+inline float g_traffic_rows[2][6] = {};
+inline bool g_traffic_have[2] = {};
 // dynamicobject.fx frame-global lighting rows (see FrameScene::dynobj_rows),
 // captured from a dynamicobject/alphatestdynamicobject PS bank (debug-path
 // classified). Guest render thread only.
@@ -381,7 +391,11 @@ inline std::unordered_map<uint64_t, std::array<uint32_t, 12>> g_frame_draw_fetch
 // teal-vest twins), so the fallback applies only to meshes with a single
 // instance in the frame. Guest-render-thread only (capture hooks +
 // BuildFrameScene), no lock needed.
-inline std::unordered_map<uint32_t, std::array<float, 72>> g_char_rows_cache;
+struct CharRowsMesh {
+  std::array<float, 72> rows = {};
+  uint32_t ctx = 0;
+};
+inline std::unordered_map<uint32_t, CharRowsMesh> g_char_rows_cache;
 // Frame-global character CSM receive biases (see FrameScene::char_shadow_bias)
 // + the guest frame they were captured on (served while <120 frames stale;
 // they only change with the scene lighting setup). Guest render thread only.
@@ -623,6 +637,9 @@ inline std::atomic<uint64_t> g_draws_spline{0};
 // recon recording (grouping the stream by shader / reading blend state).
 inline std::atomic<uint32_t> g_cur_ps_obj{0};
 inline std::atomic<uint32_t> g_cur_vs_obj{0};
+// Traffic light shader family currently bound on PS / VS (0 = none, 1 = one, 2 = two).
+inline std::atomic<uint8_t> g_cur_ps_traffic{0};
+inline std::atomic<uint8_t> g_cur_vs_traffic{0};
 inline std::atomic<uint32_t> g_rs_bank{0};
 inline std::atomic<uint32_t> g_cur_viewport[6];
 inline std::atomic<uint32_t> g_cur_scissor[4];

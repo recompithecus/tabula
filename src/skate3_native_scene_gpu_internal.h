@@ -7,6 +7,7 @@
 // declarations. Render thread only.
 
 #include "skate3_native_scene_state.h"
+#include "native/skate3_native_sun_guard.h"
 
 #include <unordered_set>
 
@@ -91,6 +92,13 @@ struct GuestTexture {
   uint32_t payload_size = 0;
   uint64_t payload_fp = 0;
   uint64_t recheck_frame = 0;
+  // Candidate observed by payload revalidation. In-place streaming writes
+  // are not coherent with the native renderer's sampled reads, so one
+  // changed fingerprint is not sufficient evidence that a complete new
+  // image exists. Require the same changed fingerprint on two consecutive
+  // polls before replacing a valid cached decode.
+  uint64_t pending_payload_fp = 0;
+  uint8_t pending_payload_confirmations = 0;
   // Consecutive failed decodes of this entry (payload still streaming in):
   // drives the escalating retry backoff at commit; the first failure
   // retries fast (the payload usually lands within a few frames; a fixed
@@ -474,15 +482,13 @@ struct RendererState {
   nrhi::Pipeline* pso = nullptr;
   nrhi::Pipeline* pso_cullback = nullptr;  // two_sided_sheet meshes (see MeshBuffers)
   nrhi::Pipeline* pso_nodepth = nullptr;
+  nrhi::Pipeline* pso_hom = nullptr;
   // environment.transparent sub-pass: straight alpha blend, depth test on,
   // z-write OFF; items drawn back-to-front after all opaque items.
   nrhi::Pipeline* pso_transparent = nullptr;
-  // Entity-fade variant of the transparent PSO: same straight alpha blend
-  // but z-write ON. A fading character/vehicle is a solid object at partial
-  // opacity; z-write-off blending composites every overlapping piece (skin
-  // under clothes, far-side doors/wheels through the body shell) into an
-  // x-ray. With depth writes the nearest surface wins and each pixel blends
-  // once, matching the game's main-pass fade.
+  // Resolve body visibility before applying uniform opacity.
+  nrhi::Pipeline* pso_fade_depth = nullptr;
+  // Shade only samples at the established body depth.
   nrhi::Pipeline* pso_fade = nullptr;
   // Hair sub-passes: transparent blend state with cull BACK / cull FRONT
   // (the game's cac_hair/defaulthair two-pass draw order).
@@ -491,6 +497,9 @@ struct RendererState {
   nrhi::Format rtv_format = nrhi::Format::kUnknown;
   nrhi::Texture* depth = nullptr;
   uint32_t depth_width = 0;
+  // HoM bones share the scene color, but test against an independently
+  // cleared depth plane so the body cannot obscure its injury overlay.
+  nrhi::Texture* hom_depth = nullptr;
   uint32_t depth_height = 0;
   // Cached guest-output texture identity (context.guest_output) for change
   // detection: the presenter recreates the output image on resize.
@@ -590,6 +599,20 @@ struct RendererState {
   uint32_t pfx_width = 0, pfx_height = 0;
   bool pfx_ready = false;
   bool pfx_failed = false;
+  // Final screen lens effect, independent of the photo-editor
+  // chain. Copy the finished output before sampling it to avoid RT/SRV
+  // feedback. The copy target idles in RENDER_TARGET state.
+  nrhi::BindingLayout* screen_fx_layout = nullptr;
+  nrhi::Pipeline* screen_fx_copy_pso = nullptr;
+  std::unordered_map<uint64_t, nrhi::Pipeline*> screen_fx_psos;
+  nrhi::Format screen_fx_format = nrhi::Format::kUnknown;
+  nrhi::Texture* screen_fx_input = nullptr;
+  nrhi::TextureView* screen_fx_input_srv = nullptr;
+  uint32_t screen_fx_width = 0, screen_fx_height = 0;
+  static constexpr uint32_t kScreenFxCbSlice = 4096;
+  static constexpr uint32_t kScreenFxCbRegions = 4;
+  nrhi::Buffer* screen_fx_cb = nullptr;
+  uint8_t* screen_fx_cb_ptr = nullptr;
   // Screen-space ambient occlusion (ssao.hlsl: GTAO over the resolved
   // scene; see ApplySsaoPass). Own binding layout: root constants b0 + two
   // single-texture tables t0/t1 + point/linear clamp samplers. Full-res
@@ -833,6 +856,10 @@ struct RendererState {
   // no z-write): darken = straight alpha, default = additive glow.
   nrhi::Pipeline* pso_spline_darken = nullptr;
   nrhi::Pipeline* pso_spline_default = nullptr;
+  // HDR layer: gamma RGB plus accumulated darken coverage in alpha.
+  nrhi::Pipeline* pso_spline_composite = nullptr;
+  nrhi::Texture* spline_layer = nullptr;
+  nrhi::TextureView* spline_layer_srv = nullptr;
   // Dynamic CSM shadows: casters render
   // into a 3-tile (depth, coverage) atlas with MIN blend (depth clear 1,
   // "uncoverage" clear 1 -> covered texels write 0), then the game's exact
@@ -904,6 +931,7 @@ struct RendererState {
   // the foliage dapple shimmer).
   float nsm_center[3] = {};
   float nsm_sun[3] = {};
+  SunAxisCandidate nsm_sun_candidate;
   float nsm_built_radius = 0.0f;
   bool nsm_dirty = true;
   uint64_t nsm_rebuild_frame = 0;
@@ -1004,10 +1032,6 @@ struct RendererState {
     uint64_t downgrade_since = 0;
   };
   std::unordered_map<uint64_t, TexStickySite> tex_sticky;
-  // First frame a texture object resolved white-with-heal-in-flight:
-  // brand-new items (no sticky fallback) skip drawing for a short window
-  // instead of flashing white.
-  std::unordered_map<uint32_t, uint64_t> tex_pending_first;
   bool failed = false;
   bool announced = false;
 };

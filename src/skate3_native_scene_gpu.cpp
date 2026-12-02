@@ -5,6 +5,7 @@
 
 #include "skate3_native_debug_dialog.h"
 #include "skate3_native_scene.h"
+#include "skate3_texture_565.h"
 
 #include "generated/skate3_init.h"
 
@@ -38,10 +39,12 @@
 #include <rex/logging.h>
 
 #include "native/skate3_native_diag.h"
+#include "native/character_fade.h"
 #include "native/skate3_native_entity.h"
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
+#include "native/skate3_native_sheet_twins.h"
 // Offline-compiled SPIR-V for the native shaders (compiled from the HLSL
 // sources with DXC): the Vulkan RHI backend consumes these blobs; the D3D12
 // backend runtime-compiles the embedded HLSL as before.
@@ -62,6 +65,7 @@
 // Cvars defined in skate3_native_scene.cpp (and SDK cvars re-declared there).
 REXCVAR_DECLARE(bool, async_shader_compilation);
 REXCVAR_DECLARE(bool, native_render_suppress_emulated_draws);
+REXCVAR_DECLARE(int32_t, native_render_targeted_readback_min_interval_ms);
 REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_2d);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_backface_cull);
@@ -171,6 +175,8 @@ REXCVAR_DECLARE(std::string, skate3_native_render_snapshot_dir);
 
 namespace skate3::native_scene {
 namespace {
+
+constexpr nrhi::Format kSplineLayerFormat = nrhi::Format::kR16G16B16A16_FLOAT;
 
 // Retire a guest texture's GPU resources AND its view. Destruction is
 // deferred inside the RHI against the CURRENT submission; the `submission`
@@ -856,6 +862,14 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
           break;
         case 37:  // k_32_32_FLOAT (hair strand-alpha UV; xenos enum 37)
         case 38:  // k_32_32_32_32_FLOAT (use xy)
+        case 57:  // k_32_32_32_FLOAT (use xy). Community custom maps
+                  // (ArenaBuilder-built worlds) declare their texcoord this
+                  // way; without this case the decode fell through to the
+                  // default and left the UV at (0,0), so every pixel sampled
+                  // one texel and the whole surface rendered as a single flat
+                  // colour - the "custom maps have no textures on the native
+                  // renderer" report. x is at +0 and y at +4 exactly as for
+                  // the other float pairs.
           u = std::bit_cast<float>(SwapU32(*reinterpret_cast<const uint32_t*>(q)));
           w = std::bit_cast<float>(SwapU32(*reinterpret_cast<const uint32_t*>(q + 4)));
           break;
@@ -893,9 +907,10 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     // encodings (decalenvironment VS: o0.zw = |uv|; baseenvironment VS:
     // maxs r2.zw = |r4.xy|). Raw signed values sample mirrored atlas cells.
     // Exception: hair meshes, their second texcoord is the strand-alpha
-    // UV, passed RAW by the hair VS (o0.zw = uv, float2), and the ocean,
-    // whose VS passes the lightmap UV raw (Out.UV.zw = In.LM, no abs).
-    if (item.char_family < 4 && item.water_ocean == 0) {
+    // UV, passed RAW by the hair VS (o0.zw = uv, float2), the ocean, whose
+    // VS passes the lightmap UV raw (Out.UV.zw = In.LM, no abs), and traffic
+    // light lamps (fam 20), whose second texcoord is the lit-lamp diffuse UV.
+    if (item.char_family < 4 && item.water_ocean == 0 && item.env_family != 20) {
       dst[v * 14 + 5] = std::fabs(dst[v * 14 + 5]);
       dst[v * 14 + 6] = std::fabs(dst[v * 14 + 6]);
     }
@@ -926,6 +941,20 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     } else {
       dst[v * 14 + 12] = dst[v * 14 + 3];
       dst[v * 14 + 13] = dst[v * 14 + 4];
+    }
+    // Traffic light lamps (fam 20): uv3 carries TEXCOORD0.zw, the lamp's
+    // status lookup (trafficlight VS: index = floor(TEXCOORD0.z * 4)). The
+    // half4 case is already the decode above; a two-component first texcoord
+    // reads z = 0 like the vertex fetch (status x).
+    if (item.env_family == 20) {
+      if (item.uv_fmt == 26) {
+        decode_uv(25, item.uv_offset + 4, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv_fmt == 38) {
+        decode_uv(37, item.uv_offset + 8, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv_fmt != 32) {
+        dst[v * 14 + 12] = 0.0f;
+        dst[v * 14 + 13] = 0.0f;
+      }
     }
     // Vertex normal: k_10_11_11 packed (x 11 bits, y 11 bits, z 10 bits,
     // LSB to MSB, signed). Zero when absent -> derivative face-normal
@@ -1060,6 +1089,18 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     dst[v * 14 + 9] = n3[0];
     dst[v * 14 + 10] = n3[1];
     dst[v * 14 + 11] = n3[2];
+    if (item.char_family == 4 || item.char_family == 5) {
+      // Hair has two UV sets. Preserve its authored T/B in the spare pair;
+      // the scene VS skins these axes before evaluating strand highlights.
+      uint32_t axes[2] = {};
+      if (item.tb_fmt == 16) {
+        axes[0] = SwapU32(*reinterpret_cast<const uint32_t*>(
+            src_vb + size_t(v) * item.stride + item.tangent_offset));
+        axes[1] = SwapU32(*reinterpret_cast<const uint32_t*>(
+            src_vb + size_t(v) * item.stride + item.binormal_offset));
+      }
+      std::memcpy(dst + v * 14 + 12, axes, sizeof(axes));
+    }
   }
   // Dynobj v2 layout telemetry (first few meshes): which tangent-frame
   // source the props carry decides between the packed authored frame and
@@ -1204,39 +1245,8 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
       }
     }
     if (tris.size() >= 2) {
-      std::vector<char> used(tris.size(), 0);
-      size_t twins = 0;
-      for (size_t i = 0; i < tris.size(); ++i) {
-        if (used[i]) {
-          continue;
-        }
-        for (size_t j = i + 1; j < tris.size(); ++j) {
-          if (used[j]) {
-            continue;
-          }
-          const float dx = tris[i].c[0] - tris[j].c[0];
-          const float dy = tris[i].c[1] - tris[j].c[1];
-          const float dz = tris[i].c[2] - tris[j].c[2];
-          const float d2 = dx * dx + dy * dy + dz * dz;
-          // Plane separation along i's normal must be small (back-to-back
-          // sheets); in-plane offset up to the triangle scale (opposite
-          // diagonal splits put twin centroids half a quad apart).
-          const float along = std::fabs(dx * tris[i].n[0] + dy * tris[i].n[1] +
-                                        dz * tris[i].n[2]);
-          const float lat_limit = 0.5f * (tris[i].edge + tris[j].edge);
-          if (along > 0.05f || d2 - along * along > lat_limit * lat_limit) {
-            continue;
-          }
-          const float dot = tris[i].n[0] * tris[j].n[0] + tris[i].n[1] * tris[j].n[1] +
-                            tris[i].n[2] * tris[j].n[2];
-          if (dot < -0.9f) {
-            used[i] = 1;
-            used[j] = 1;
-            twins += 2;
-            break;
-          }
-        }
-      }
+      static thread_local SheetTwinScratch scratch;
+      const size_t twins = CountSheetTwins(tris, scratch);
       // Fully twinned sheets (banners ~100%), OR a meaningful twin patch
       // inside a larger single-sided mesh (harbor sailboats: the twinned
       // SAIL rides a hull/mast mesh at 4-8% twins; the coincident copies
@@ -2299,7 +2309,8 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
   const xenos::TextureFormat cube_base_fmt = rex::graphics::GetBaseFormat(info.format);
   const bool rgba_chain =
       (cube_base_fmt == xenos::TextureFormat::k_DXT1 ||
-       cube_base_fmt == xenos::TextureFormat::k_8_8_8_8) &&
+       cube_base_fmt == xenos::TextureFormat::k_8_8_8_8 ||
+       cube_base_fmt == xenos::TextureFormat::k_5_6_5) &&
       width >= 8 && (width & (width - 1)) == 0 && width == height;
   uint32_t mip_levels = 1;
   if (!rgba_chain && info.memory.mip_address != 0 && (width & (width - 1)) == 0 &&
@@ -2440,6 +2451,15 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
               std::memcpy(&rgba[(size_t(by * 4 + r) * width + bx * 4) * 4],
                           px[r * 4], 16);
             }
+          }
+        } else if (cube_base_fmt == xenos::TextureFormat::k_5_6_5) {
+          // Unlike BC1 endpoints, plain Xenos 565 is low-X/high-Z.
+          // Convert to RGBA with the same component ordering as 2D textures
+          // so reflections don't swap red/blue (e.g. blue water -> orange).
+          for (uint32_t x = 0; x < width; ++x) {
+            uint16_t value;
+            std::memcpy(&value, bc_row.data() + size_t(x) * 2, 2);
+            skate3::texture::Decode565(value, &rgba[(size_t(by) * width + x) * 4]);
           }
         } else {
           // k_8_8_8_8: post-endian-swap bytes are already component order
@@ -2612,6 +2632,14 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
                       bytes_per_block);
         }
         SwapGuestEndian(out_row, row_bytes, info.endianness);
+        if (cube_base_fmt == xenos::TextureFormat::k_5_6_5) {
+          for (uint32_t x = 0; x < row_bytes; x += 2) {
+            uint16_t value;
+            std::memcpy(&value, out_row + x, 2);
+            value = skate3::texture::Host565(value);
+            std::memcpy(out_row + x, &value, 2);
+          }
+        }
       }
     }
   }
@@ -2803,9 +2831,9 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
   // previous pipelines (in-flight frames keep them alive via the deferred
   // destruction queue).
   for (nrhi::Pipeline** p :
-       {&g_r.pso, &g_r.pso_cullback, &g_r.pso_transparent, &g_r.pso_fade,
+       {&g_r.pso, &g_r.pso_cullback, &g_r.pso_transparent, &g_r.pso_fade_depth, &g_r.pso_fade,
         &g_r.pso_hair_a, &g_r.pso_hair_b, &g_r.pso_nodepth,
-        &g_r.pso_outline_mask}) {
+        &g_r.pso_outline_mask, &g_r.pso_hom}) {
     if (*p != nullptr) {
       device->DestroyDeferred(*p);
       *p = nullptr;
@@ -2884,13 +2912,15 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
   pso.blend.dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
   pso.blend.op_alpha = nrhi::BlendOp::kAdd;
   g_r.pso_transparent = device->CreateGraphicsPipeline(pso);
-  // Entity-fade variant: z-write ON (see RendererState::pso_fade). Drawn
-  // at the head of the blended sub-pass so glass/hair still composite
-  // over the faded body.
-  pso.depth.write_enable = true;
+  // Establish the nearest body surface before blending any overlapping piece.
+  nrhi::GraphicsPipelineDesc fade_depth = pso;
+  fade_depth.depth.write_enable = true;
+  fade_depth.blend = {};
+  fade_depth.blend.write_mask = 0;
+  g_r.pso_fade_depth = device->CreateGraphicsPipeline(fade_depth);
+  pso.depth.func = nrhi::CompareFunc::kEqual;
   g_r.pso_fade = device->CreateGraphicsPipeline(pso);
-  // (nullptr = fade items fall back to the z-write-off blend)
-  pso.depth.write_enable = false;
+  pso.depth.func = nrhi::CompareFunc::kLess;
   // Hair passes: the game draws hair twice with the SAME shader; cull
   // BACK then cull FRONT (cac_hair.xml passes 0/1) so far-side strands
   // never composite over near-side ones (one uncull(ed) blended pass
@@ -2920,10 +2950,35 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
   }
   pso.rtv_format = scene_fmt;
   pso.sample_count = g_r.msaa;
+  // The retail HoM shader supplies its injury color and rim highlight.
+  // Its observed draw state is replace blending, LEQUAL depth with writes,
+  // and front-face culling. A private cleared depth plane preserves bone
+  // self-occlusion while reconstructing the gameplay x-ray effect.
+  nrhi::Shader* hom_vs = device->CreateShader(
+      MakeShaderDesc(nrhi::ShaderStage::kVertex, "scene.hlsl", kShaderSource,
+                     "vs_hom", nullptr, ""));
+  nrhi::Shader* hom_ps = device->CreateShader(
+      MakeShaderDesc(nrhi::ShaderStage::kPixel, "scene.hlsl", kShaderSource,
+                     "ps_hom", ps_def_count != 0 ? ps_defs : nullptr,
+                     ps_variant));
+  if (hom_vs != nullptr && hom_ps != nullptr) {
+    pso.vs = hom_vs;
+    pso.ps = hom_ps;
+    pso.cull = nrhi::CullMode::kFront;
+    pso.blend = {};
+    pso.depth.test_enable = true;
+    pso.depth.write_enable = true;
+    pso.depth.func = nrhi::CompareFunc::kLessEqual;
+    pso.dsv_format = nrhi::Format::kD32_FLOAT;
+    g_r.pso_hom = device->CreateGraphicsPipeline(pso);
+  }
+  if (hom_vs != nullptr) device->DestroyDeferred(hom_vs);
+  if (hom_ps != nullptr) device->DestroyDeferred(hom_ps);
   device->DestroyDeferred(vs);
   device->DestroyDeferred(ps);
   if (g_r.pso == nullptr || g_r.pso_nodepth == nullptr ||
-      g_r.pso_transparent == nullptr) {
+      g_r.pso_transparent == nullptr || g_r.pso_fade_depth == nullptr ||
+      g_r.pso_fade == nullptr || g_r.pso_hom == nullptr) {
     REXLOG_ERROR("native-scene: PSO creation failed");
     g_r.failed = true;
     return false;
@@ -3160,9 +3215,10 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     // In-world spline pipelines: drawn inside the scene pass (MSAA sample
     // count, depth test LESS_EQUAL, no z-write) with the game's own blend
     // states (spline.xml): darken = straight alpha, default = additive.
-    // Under HDR the pixel shaders encode through the tone chain's inverse
-    // (SplineOut) so the host tonemap restores the authored look.
-    for (nrhi::Pipeline** p : {&g_r.pso_spline_darken, &g_r.pso_spline_default}) {
+    // HDR accumulates gamma-space colour and darken coverage separately
+    // from scene lighting, then composites after tone mapping.
+    for (nrhi::Pipeline** p : {&g_r.pso_spline_darken, &g_r.pso_spline_default,
+                              &g_r.pso_spline_composite}) {
       if (*p != nullptr) {
         device->DestroyDeferred(*p);
         *p = nullptr;
@@ -3216,7 +3272,7 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     sp.input_elements = input_spline;
     sp.input_element_count = 3;
     sp.vertex_stride = 28;
-    sp.rtv_format = g_r.hdr_active ? g_r.hdr_scene_format
+    sp.rtv_format = g_r.hdr_active ? kSplineLayerFormat
                                    : context.guest_output->format();
     sp.dsv_format = nrhi::Format::kD32_FLOAT;
     sp.sample_count = g_r.msaa;
@@ -3227,14 +3283,16 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     sp.ps = spk;
     sp.blend.src = nrhi::BlendFactor::kSrcAlpha;
     sp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
-    sp.blend.src_alpha = nrhi::BlendFactor::kSrcAlpha;
+    sp.blend.src_alpha = g_r.hdr_active ? nrhi::BlendFactor::kOne
+                                       : nrhi::BlendFactor::kSrcAlpha;
     sp.blend.dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
     g_r.pso_spline_darken = device->CreateGraphicsPipeline(sp);
     // default pass: additive glow.
     sp.ps = spd;
     sp.blend.src = nrhi::BlendFactor::kOne;
     sp.blend.dst = nrhi::BlendFactor::kOne;
-    sp.blend.src_alpha = nrhi::BlendFactor::kOne;
+    sp.blend.src_alpha = g_r.hdr_active ? nrhi::BlendFactor::kZero
+                                       : nrhi::BlendFactor::kOne;
     sp.blend.dst_alpha = nrhi::BlendFactor::kOne;
     g_r.pso_spline_default = device->CreateGraphicsPipeline(sp);
     device->DestroyDeferred(svs);
@@ -3245,6 +3303,72 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
       g_r.failed = true;
       return false;
     }
+    if (g_r.hdr_active) {
+      const std::string samples = std::to_string(g_r.msaa);
+      const std::string variant = "SAMPLES=" + samples;
+      const nrhi::ShaderMacro defs[] = {{"SAMPLES", samples.c_str()}, {nullptr, nullptr}};
+      nrhi::Shader* cvs = device->CreateShader(
+          MakeShaderDesc(nrhi::ShaderStage::kVertex, "outline.hlsl",
+                         kOutlineShaderSource, "vs_main", nullptr, ""));
+      nrhi::Shader* cps = device->CreateShader(
+          MakeShaderDesc(nrhi::ShaderStage::kPixel, "spline.hlsl",
+                         kShaderSplineSource, "ps_composite", defs, variant.c_str()));
+      if (cvs == nullptr || cps == nullptr) {
+        if (cvs != nullptr) device->DestroyDeferred(cvs);
+        if (cps != nullptr) device->DestroyDeferred(cps);
+        REXLOG_ERROR("native-scene: spline composite shader compile failed");
+        g_r.failed = true;
+        return false;
+      }
+      nrhi::GraphicsPipelineDesc cp;
+      cp.layout = g_r.layout;
+      cp.vs = cvs;
+      cp.ps = cps;
+      cp.rtv_format = context.guest_output->format();
+      cp.cull = nrhi::CullMode::kNone;
+      cp.blend.enable = true;
+      cp.blend.src = nrhi::BlendFactor::kOne;
+      cp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
+      cp.blend.src_alpha = nrhi::BlendFactor::kZero;
+      cp.blend.dst_alpha = nrhi::BlendFactor::kOne;
+      g_r.pso_spline_composite = device->CreateGraphicsPipeline(cp);
+      device->DestroyDeferred(cvs);
+      device->DestroyDeferred(cps);
+      if (g_r.pso_spline_composite == nullptr) {
+        REXLOG_ERROR("native-scene: spline composite PSO creation failed");
+        g_r.failed = true;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool EnsureSplineLayer(const NativeGuestOutputRenderContext& context) {
+  if (g_r.spline_layer_srv != nullptr) {
+    return true;
+  }
+  nrhi::TextureDesc desc;
+  desc.width = context.guest_output_width;
+  desc.height = context.guest_output_height;
+  desc.format = kSplineLayerFormat;
+  desc.sample_count = g_r.msaa;
+  desc.usage = nrhi::kTextureUsageRenderTarget;
+  desc.initial_state = nrhi::ResourceState::kRenderTarget;
+  g_r.spline_layer = context.device->CreateTexture(desc);
+  if (g_r.spline_layer != nullptr) {
+    nrhi::TextureViewDesc vd;
+    vd.dimension = g_r.msaa > 1 ? nrhi::ViewDimension::k2DMS : nrhi::ViewDimension::k2D;
+    g_r.spline_layer_srv = context.device->CreateTextureView(g_r.spline_layer, vd);
+  }
+  if (g_r.spline_layer_srv == nullptr) {
+    if (g_r.spline_layer != nullptr) {
+      context.device->DestroyDeferred(g_r.spline_layer);
+      g_r.spline_layer = nullptr;
+    }
+    REXLOG_ERROR("native-scene: spline layer creation failed");
+    g_r.failed = true;
+    return false;
   }
   return true;
 }
@@ -3576,6 +3700,193 @@ bool EnsurePhotoFxPipeline(const NativeGuestOutputRenderContext& context) {
   REXLOG_INFO("native-scene: photo postfx pipeline ready (9 passes, msaa={})",
               g_r.msaa);
   return true;
+}
+
+// The final lens shader also runs during gameplay and replay. It needs only its own layout, a full-size input
+// copy and one constant slice; creating the complete photo chain here would
+// allocate unused depth, DOF and grade resources.
+bool DecodeScreenFxBlend(const FrameScene::ScreenFx& fx,
+                         nrhi::BlendStateDesc& blend) {
+  // Preserve supported guest factors rather than inferring blend state
+  // from the pixel shader's opaque/alpha name.
+  const auto factor = [](uint32_t guest, nrhi::BlendFactor& host) {
+    switch (guest) {
+      case 0: host = nrhi::BlendFactor::kZero; return true;
+      case 1: host = nrhi::BlendFactor::kOne; return true;
+      case 6: host = nrhi::BlendFactor::kSrcAlpha; return true;
+      case 7: host = nrhi::BlendFactor::kInvSrcAlpha; return true;
+      default: return false;
+    }
+  };
+  const auto op = [](uint32_t guest, nrhi::BlendOp& host) {
+    switch (guest) {
+      case 0: host = nrhi::BlendOp::kAdd; return true;
+      case 2: host = nrhi::BlendOp::kMin; return true;
+      default: return false;
+    }
+  };
+  const uint32_t control = fx.render_states[1];
+  blend.write_mask = uint8_t(fx.color_mask & 0xFu);
+  if ((fx.render_states[2] & 0x18u) != 0 ||
+      !factor(control & 31u, blend.src) ||
+      !factor((control >> 8) & 31u, blend.dst) ||
+      !factor((control >> 16) & 31u, blend.src_alpha) ||
+      !factor((control >> 24) & 31u, blend.dst_alpha) ||
+      !op((control >> 5) & 7u, blend.op) ||
+      !op((control >> 21) & 7u, blend.op_alpha)) {
+    return false;
+  }
+  blend.enable = !(blend.src == nrhi::BlendFactor::kOne &&
+                   blend.dst == nrhi::BlendFactor::kZero &&
+                   blend.src_alpha == nrhi::BlendFactor::kOne &&
+                   blend.dst_alpha == nrhi::BlendFactor::kZero &&
+                   blend.op == nrhi::BlendOp::kAdd &&
+                   blend.op_alpha == nrhi::BlendOp::kAdd);
+  return true;
+}
+
+nrhi::Pipeline* EnsureScreenFxPipeline(
+    const NativeGuestOutputRenderContext& context,
+    const FrameScene::ScreenFx& fx) {
+  nrhi::BlendStateDesc blend;
+  if (!DecodeScreenFxBlend(fx, blend)) {
+    static uint32_t unsupported_logs = 0;
+    if (unsupported_logs++ < 8) {
+      REXLOG_WARN("native-scene: screen effect skipped: unsupported blend/alpha "
+                  "state blend={:08X} color={:08X}",
+                  fx.render_states[1], fx.render_states[2]);
+    }
+    return nullptr;
+  }
+  if (blend.write_mask == 0) return nullptr;
+  nrhi::Device* device = context.device;
+  const nrhi::Format format = context.guest_output->format();
+  if (g_r.screen_fx_format != format) {
+    for (const auto& [key, pso] : g_r.screen_fx_psos) {
+      device->DestroyDeferred(pso);
+    }
+    g_r.screen_fx_psos.clear();
+    if (g_r.screen_fx_copy_pso != nullptr) {
+      device->DestroyDeferred(g_r.screen_fx_copy_pso);
+      g_r.screen_fx_copy_pso = nullptr;
+    }
+    if (g_r.screen_fx_input_srv != nullptr) {
+      device->DestroyDeferred(g_r.screen_fx_input_srv);
+      g_r.screen_fx_input_srv = nullptr;
+    }
+    if (g_r.screen_fx_input != nullptr) {
+      device->DestroyDeferred(g_r.screen_fx_input);
+      g_r.screen_fx_input = nullptr;
+    }
+    g_r.screen_fx_format = format;
+    g_r.screen_fx_width = g_r.screen_fx_height = 0;
+  }
+  if (g_r.screen_fx_layout == nullptr) {
+    nrhi::BindingLayoutDesc desc;
+    desc.param_count = 2;
+    desc.params[0] = {nrhi::BindingParamKind::kConstantBuffer, 0, 1,
+                      nrhi::Visibility::kAll};
+    desc.params[1] = {nrhi::BindingParamKind::kTextureTable, 0, 3,
+                      nrhi::Visibility::kPixel};
+    desc.static_sampler_count = 1;
+    desc.static_samplers[0] = {0, nrhi::Filter::kLinear,
+                               nrhi::AddressMode::kClamp, 1};
+    desc.allow_input_layout = false;
+    g_r.screen_fx_layout = device->CreateBindingLayout(desc);
+    if (g_r.screen_fx_layout == nullptr) return nullptr;
+  }
+  if (g_r.screen_fx_cb == nullptr) {
+    g_r.screen_fx_cb = CreateUploadBuffer(
+        device, size_t(RendererState::kScreenFxCbSlice) *
+                    RendererState::kScreenFxCbRegions);
+    if (g_r.screen_fx_cb != nullptr) {
+      g_r.screen_fx_cb_ptr =
+          static_cast<uint8_t*>(device->Map(g_r.screen_fx_cb));
+    }
+    if (g_r.screen_fx_cb_ptr == nullptr) {
+      if (g_r.screen_fx_cb != nullptr) {
+        device->DestroyDeferred(g_r.screen_fx_cb);
+        g_r.screen_fx_cb = nullptr;
+      }
+      return nullptr;
+    }
+  }
+  if (g_r.screen_fx_input == nullptr || g_r.screen_fx_input_srv == nullptr ||
+      g_r.screen_fx_width != context.guest_output_width ||
+      g_r.screen_fx_height != context.guest_output_height) {
+    if (g_r.screen_fx_input_srv != nullptr) {
+      device->DestroyDeferred(g_r.screen_fx_input_srv);
+      g_r.screen_fx_input_srv = nullptr;
+    }
+    if (g_r.screen_fx_input != nullptr) {
+      device->DestroyDeferred(g_r.screen_fx_input);
+      g_r.screen_fx_input = nullptr;
+    }
+    nrhi::TextureDesc desc;
+    desc.width = context.guest_output_width;
+    desc.height = context.guest_output_height;
+    desc.format = format;
+    desc.usage = nrhi::kTextureUsageRenderTarget;
+    desc.initial_state = nrhi::ResourceState::kRenderTarget;
+    g_r.screen_fx_input = device->CreateTexture(desc);
+    if (g_r.screen_fx_input == nullptr) return nullptr;
+    nrhi::TextureViewDesc view;
+    view.mip_levels = 1;
+    g_r.screen_fx_input_srv =
+        device->CreateTextureView(g_r.screen_fx_input, view);
+    if (g_r.screen_fx_input_srv == nullptr) return nullptr;
+    g_r.screen_fx_width = context.guest_output_width;
+    g_r.screen_fx_height = context.guest_output_height;
+  }
+  const auto build = [&](const char* file, const char* source,
+                         const char* vs_entry, const char* ps_entry,
+                         const nrhi::BlendStateDesc& state) {
+    nrhi::Shader* vs = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kVertex, file, source, vs_entry, nullptr, ""));
+    nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kPixel, file, source, ps_entry, nullptr, ""));
+    nrhi::Pipeline* result = nullptr;
+    if (vs != nullptr && ps != nullptr) {
+      nrhi::GraphicsPipelineDesc desc;
+      desc.layout = g_r.screen_fx_layout;
+      desc.vs = vs;
+      desc.ps = ps;
+      desc.cull = nrhi::CullMode::kNone;
+      desc.rtv_format = format;
+      desc.sample_count = 1;
+      desc.blend = state;
+      result = device->CreateGraphicsPipeline(desc);
+    }
+    if (vs != nullptr) device->DestroyDeferred(vs);
+    if (ps != nullptr) device->DestroyDeferred(ps);
+    return result;
+  };
+  if (g_r.screen_fx_copy_pso == nullptr) {
+    g_r.screen_fx_copy_pso = build("photo_fx.hlsl", kPhotoFxShaderSource,
+                                  "vs_raw", "ps_blit", {});
+    if (g_r.screen_fx_copy_pso == nullptr) return nullptr;
+  }
+  const uint64_t key = uint64_t(fx.render_states[1] & 0x1FFF1FFFu) |
+                       (uint64_t(blend.write_mask) << 32) |
+                       (uint64_t(fx.scaled_uv) << 36) |
+                       (uint64_t(fx.variant) << 37);
+  const auto found = g_r.screen_fx_psos.find(key);
+  if (found != g_r.screen_fx_psos.end()) return found->second;
+  const char* ps_entry = fx.variant == ScreenFxVariant::kOpaque ? "ps_opaque"
+                         : "ps_alpha";
+  nrhi::Pipeline* pso = build("screen_fx.hlsl", kScreenFxShaderSource,
+                              fx.scaled_uv ? "vs_scaled" : "vs_raw", ps_entry,
+                              blend);
+  if (pso == nullptr) return nullptr;
+  // Bound the state cache even if the guest stages many unusual masks.
+  if (g_r.screen_fx_psos.size() >= 64) {
+    for (const auto& [old_key, old_pso] : g_r.screen_fx_psos) {
+      device->DestroyDeferred(old_pso);
+    }
+    g_r.screen_fx_psos.clear();
+  }
+  g_r.screen_fx_psos.emplace(key, pso);
+  return pso;
 }
 
 // Shadow atlas targets + the always-bound b1 receiver constant buffer.
@@ -4000,6 +4311,18 @@ bool EnsureOutputSizedTargets(const NativeGuestOutputRenderContext& context) {
       g_r.targets_hdr != g_r.hdr_active ||
       g_r.targets_scene_fmt != want_scene_fmt ||
       g_r.targets_msaa != g_r.msaa) {
+    if (g_r.spline_layer_srv != nullptr) {
+      device->DestroyDeferred(g_r.spline_layer_srv);
+      g_r.spline_layer_srv = nullptr;
+    }
+    if (g_r.spline_layer != nullptr) {
+      device->DestroyDeferred(g_r.spline_layer);
+      g_r.spline_layer = nullptr;
+    }
+    if (g_r.hom_depth != nullptr) {
+      device->DestroyDeferred(g_r.hom_depth);
+      g_r.hom_depth = nullptr;
+    }
     if (g_r.depth) {
       // The AO/SSR/volumetric scene-depth SRVs alias this texture and
       // re-point on pointer identity; heap reuse can hand the NEW depth
@@ -4140,6 +4463,20 @@ bool EnsureOutputSizedTargets(const NativeGuestOutputRenderContext& context) {
     g_r.targets_msaa = g_r.msaa;
   }
   return true;
+}
+
+bool EnsureHallOfMeatDepth(const NativeGuestOutputRenderContext& context) {
+  if (g_r.hom_depth != nullptr) return true;
+  nrhi::TextureDesc desc;
+  desc.width = context.guest_output_width;
+  desc.height = context.guest_output_height;
+  desc.format = nrhi::Format::kD32_FLOAT;
+  desc.sample_count = g_r.msaa;
+  desc.usage = nrhi::kTextureUsageDepthStencil;
+  desc.initial_state = nrhi::ResourceState::kDepthWrite;
+  desc.clear_depth = 1.0f;
+  g_r.hom_depth = context.device->CreateTexture(desc);
+  return g_r.hom_depth != nullptr;
 }
 
 bool EnsurePipeline(const NativeGuestOutputRenderContext& context) {
@@ -4390,7 +4727,7 @@ void WarmItemResources(const NativeGuestOutputRenderContext& context, uint8_t* b
   if (REXCVAR_GET(skate3_native_render_scene_macro)) {
     warm_texture(item.macro_tex);
   }
-  if (item.water || item.char_family >= 6 || item.dynobj != 0 ||
+  if (item.water || item.char_family >= 1 || item.dynobj != 0 ||
       (item.env_family >= 1 && item.env_family <= 6)) {
     // v2: fams 1-4 and the dynobj families sample their base normal map
     // per-pixel too.
@@ -4628,7 +4965,7 @@ void ProcessPrewarmEntry(uint8_t* base, const PrewarmEntry& e) {
   if (REXCVAR_GET(skate3_native_render_scene_macro)) {
     stage_texture(item.macro_tex);
   }
-  if (item.water || item.char_family >= 6 || item.dynobj != 0 ||
+  if (item.water || item.char_family >= 1 || item.dynobj != 0 ||
       (item.env_family >= 1 && item.env_family <= 6)) {
     // v2: fams 1-4 and the dynobj families sample their base normal map
     // per-pixel too.
@@ -5076,6 +5413,51 @@ bool g_loading_native_frame = false;
 // loading screen, so yielding there would flash the stale pre-load frame.
 bool g_loading_hold = false;
 
+bool PortraitMenuActive() {
+  constexpr uint32_t kFrontEndManagerPtr = 0x830CFE14;
+  constexpr uint32_t kTeamScreen = 63;
+  constexpr uint32_t kNewTeamScreen = 67;
+  constexpr uint32_t kImportScreen = 68;
+  constexpr uint32_t kStackEntrySize = 20;
+  uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
+  uint32_t mgr = 0, beg = 0, end = 0, screen = 0;
+
+  if (base == nullptr ||
+      !GuestTryLoadU32(base, kFrontEndManagerPtr, &mgr) || mgr == 0 ||
+      !GuestTryLoadU32(base, mgr + 0x210, &beg) ||
+      !GuestTryLoadU32(base, mgr + 0x214, &end) || beg >= end ||
+      end - beg > kStackEntrySize * 16 ||
+      (end - beg) % kStackEntrySize != 0 ||
+      !GuestTryLoadU32(base, end - kStackEntrySize, &screen)) {
+    return false;
+  }
+
+  return screen == kTeamScreen || screen == kNewTeamScreen ||
+         screen == kImportScreen;
+}
+
+void UpdatePortraitReadback() {
+  // Portraits CPU-encode one-shot resolves. Throttling can skip their final
+  // frame and cache a blank image until the preset is regenerated.
+  static bool s_readback_forced = false;
+  static int32_t s_readback_saved = 0;
+  const bool portrait_menu =
+      rex::kernel::guest_presence::GameplayContextValue() == 0 &&
+      PortraitMenuActive();
+
+  if (portrait_menu && !s_readback_forced) {
+    s_readback_saved = REXCVAR_GET(native_render_targeted_readback_min_interval_ms);
+    REXCVAR_SET(native_render_targeted_readback_min_interval_ms, 0);
+    s_readback_forced = true;
+    REXLOG_INFO("native-scene: portrait readback throttle disabled");
+  } else if (!portrait_menu && s_readback_forced) {
+    REXCVAR_SET(native_render_targeted_readback_min_interval_ms, s_readback_saved);
+    s_readback_forced = false;
+    REXLOG_INFO("native-scene: portrait readback throttle restored ({} ms)",
+                s_readback_saved);
+  }
+}
+
 // Menus / pause / loading yield gate (see the comment at the call site):
 // returns true when RenderScene must yield this frame to the emulated
 // output. Handles the cache clears on entry and the takeover re-arm +
@@ -5092,6 +5474,7 @@ bool YieldForMenus(const NativeGuestOutputRenderContext& context) {
   // in-place rewrites of UI textures (the one-shot skater-portrait resolves)
   // heal within a couple of frames instead of up to 16.
   g_in_menus_frame.store(in_menus, std::memory_order_relaxed);
+
   if (!in_menus) {
     s_seen_gameplay = true;
   }
@@ -5271,6 +5654,7 @@ bool YieldForMenus(const NativeGuestOutputRenderContext& context) {
       // records whose meshes survive the transition would keep casting
       // (an entire arriving area sat under the previous map's building
       // shadows). Invalidate the sun map with it.
+      g_r.nsm_sun_candidate = {};
       g_r.static_casters.clear();
       g_r.nsm_dirty = true;
       g_r.static_sun_valid = false;
@@ -6020,7 +6404,6 @@ void ReleaseRetiredAndFlushCaches(const NativeGuestOutputRenderContext& context)
     g_r.tex_routes.clear();
     g_r.words_sticky.clear();
     g_r.tex_sticky.clear();
-    g_r.tex_pending_first.clear();
     REXLOG_INFO("native-scene: texture cache flushed (debug dialog)");
   }
   if (g_flush_meshes.exchange(false, std::memory_order_relaxed)) {
@@ -6138,15 +6521,13 @@ static void RenderStaticSunMap(const NativeGuestOutputRenderContext& context,
                            sun[2] * g_r.nsm_sun[2];
     if (held_dot < 0.999995f) {
       // The captured axis disagrees with the built one: require it to
-      // persist two consecutive build frames before it can drive a
-      // rebuild; until then keep working along the held axis.
-      static float s_cand[3] = {};
-      static uint64_t s_cand_frame = 0;
-      const float cand_dot =
-          sun[0] * s_cand[0] + sun[1] * s_cand[1] + sun[2] * s_cand[2];
-      const bool confirmed = s_cand_frame + 1 == frame_number && cand_dot > 0.9999f;
-      std::memcpy(s_cand, sun, sizeof(s_cand));
-      s_cand_frame = frame_number;
+      // persist across two distinct fresh guest captures before it can drive a
+      // rebuild; until then keep working along the held axis. A stale row bank
+      // rendered twice is still only ONE capture, and pause previews must not
+      // teach the persistent world map a different light.
+      const bool confirmed = g_r.nsm_sun_candidate.Confirm(
+          sun, scene.shadow_capture_frame,
+          !g_in_menus_frame.load(std::memory_order_relaxed) && scene.shadow_age <= 1);
       if (!confirmed) {
         static std::atomic<uint32_t> s_jump_logs{0};
         const uint32_t n = s_jump_logs.fetch_add(1, std::memory_order_relaxed);
@@ -6157,6 +6538,8 @@ static void RenderStaticSunMap(const NativeGuestOutputRenderContext& context,
         }
         std::memcpy(sun, g_r.nsm_sun, sizeof(sun));
       }
+    } else {
+      g_r.nsm_sun_candidate = {};
     }
   }
   const float zl[3] = {-sun[0], -sun[1], -sun[2]};
@@ -6510,7 +6893,7 @@ bool RenderShadowAtlas(const NativeGuestOutputRenderContext& context,
     std::vector<Caster> casters;
     bool any_clip = false;
     for (const DrawItem& item : scene.items) {
-      if (item.transparent || item.unlit || item.cloth_quads) {
+      if (item.hall_of_meat || item.transparent || item.unlit || item.cloth_quads) {
         continue;
       }
       const bool skinned = item.skinned && !item.bones.empty();
@@ -7535,6 +7918,7 @@ void AddGuestOcclSkipped(uint32_t n) {
 namespace {
 
 bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_data*/) {
+  UpdatePortraitReadback();
   if (!SceneEnabled() ||
       (context.backend != NativeGuestOutputBackend::kD3D12 &&
        context.backend != NativeGuestOutputBackend::kVulkan)) {
@@ -7697,7 +8081,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   const uint32_t bone_region =
       uint32_t(frame_number % RendererState::kBoneRegions) *
       RendererState::kBoneRegionSize;
-  g_r.bone_ring_offset = 0;
+  // A neutral b2 block prevents ordinary draws from inheriting body opacity.
+  std::memset(g_r.bone_ring_cpu + bone_region, 0, 512u);
+  g_r.bone_ring_offset = 512u;
   g_r.ropa_ring_offset = 0;
 
   {
@@ -7957,10 +8343,6 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       std::memcpy(cb + 8, sh + 16, 4 * sizeof(float));   // sh_z   = PS c4
       std::memcpy(cb + 12, sh + 4, 4 * sizeof(float));   // sh_c1  = PS c1
       std::memcpy(cb + 16, sh + 8, 4 * sizeof(float));   // sh_c2  = PS c2
-      cb[20] = sh[32];                                   // sh_color = PS c8
-      cb[21] = sh[33];
-      cb[22] = sh[34];
-      cb[23] = 0.299f * sh[32] + 0.587f * sh[33] + 0.114f * sh[34];
       cb[24] = sh[20];  // depth bias (PS c5.x)
       cb[25] = 1.0f;    // enable
       // sh_misc.zw = atlas dimensions (3*tile x tile) for the char path's
@@ -7976,6 +8358,19 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         cb[58] = scene.char_shadow_bias[2];
         cb[59] = 1.0f;
       }
+    }
+    // Shadow color (sh_color = PS c8, the floor of every world family's
+    // min(lm^2, s + sh_color) clamp) comes from the same world bank as the
+    // light rows, so it is served whenever they are valid, not only when the
+    // dynamic atlas drew. The static sun map shades on frames with no
+    // dynamic caster too (cutscene cameras, frames whose characters the
+    // game left out of its own shadow passes); a zero floor there clamped
+    // every static-shadowed lightmapped surface to pure black.
+    if (scene.shadow_valid) {
+      cb[20] = sh[32];
+      cb[21] = sh[33];
+      cb[22] = sh[34];
+      cb[23] = 0.299f * sh[32] + 0.587f * sh[33] + 0.114f * sh[34];
     }
     // PCSS soft-shadow rows (sh_pcss / sh_pcss2, cb[136..143]). Filled
     // whenever the light rows are valid; the static sun-shadow sampler
@@ -8302,6 +8697,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   // cost. Sampled once per RenderScene call; the per-item clock reads only
   // happen while the cvar is on.
   const bool prof_items = REXCVAR_GET(skate3_native_render_scene_perf_items);
+  bool opaque_scene_pass = false;
+  CharacterFadeUniformCache fade_uniforms;
+  std::unordered_map<const DrawItem*, VbBinding> fade_ropa_bindings;
   const auto draw_item = [&](const DrawItem& item) {
     // Stage split points (profiling only): t0..t1 mesh serve, t1..t2 texture
     // serve, t2..t3 constants assembly, t3..end binds + draw recording.
@@ -8311,6 +8709,13 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     if (prof_items) {
       di_t0 = PerfClock::now();
     }
+    const auto body_fade = ResolveCharacterBodyFade(
+        item.char_family, item.char_alpha, item.lw_alpha,
+        item.char_rows[14 * 4 + 1], item.char_rows[14 * 4],
+        debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade));
+    const bool shared_body_uniforms = body_fade.eligible &&
+                                     body_fade.opacity > 0.004f &&
+                                     body_fade.opacity < 0.999f;
     // NO per-frame inline decodes here. Static content (world geometry,
     // props) loads/heals on the decode workers via the miss queue; a
     // texture decode averages ~10 ms and panning surfaces dozens of new
@@ -8394,24 +8799,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // front/back copies z-fight into lightmap flicker at range (banners/
     // flags). Opaque depth pass only; a mirrored instance (negative world
     // determinant) would flip winding, so those stay uncull(ed).
-    // (hair items with a validated lighting capture draw in the blended
-    // sub-pass under their own cull PSOs; never reset those here)
-    const bool hair_pass = item.char_family >= 4 && item.char_family <= 5 &&
-                           item.char_rows[14 * 4 + 1] > 0.0f;
-    // reflective_trans glass draws in the blended sub-pass whenever its
-    // exact branch is live (same gate as the sub-pass routing below); the
-    // opaque cull-PSO reset must not fire there.
-    const bool refl_trans_pass =
-        item.env_family == 13 && debug_mode == 0 && scene.shadow_valid;
-    // Character items mid-fade (spawn settle / distance) draw in the blended
-    // sub-pass too (same gate as the routing below), same exemption.
-    const bool char_fade_pass =
-        (item.char_family == 1 || item.char_family == 2 ||
-         item.char_family == 3 || item.char_family == 6) &&
-        debug_mode == 0 && CharFadeAlpha(item) < 0.999f &&
-        REXCVAR_GET(skate3_native_render_scene_entity_fade);
-    if (use_depth && !item.transparent && !item.water && !hair_pass &&
-        !refl_trans_pass && !char_fade_pass && g_r.pso_cullback != nullptr) {
+    // Visibility and blend passes retain their caller-selected pipeline.
+    if (opaque_scene_pass && use_depth && g_r.pso_cullback != nullptr) {
       const float* w = item.world;
       const float det3 = w[0] * (w[5] * w[10] - w[6] * w[9]) -
                          w[1] * (w[4] * w[10] - w[6] * w[8]) +
@@ -8587,7 +8976,27 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                  : (g_in_menus_frame.load(std::memory_order_relaxed) ? 2ull
                                                                      : 16ull));
         const uint64_t fp = SampleProbeFingerprint(base, e);
-        const bool fp_new = fp != 0 && fp != e.payload_fp;
+        const bool fp_changed = fp != 0 && fp != e.payload_fp;
+        bool fp_new = false;
+        if (fp_changed) {
+          if (e.pending_payload_fp == fp) {
+            if (e.pending_payload_confirmations < 2) {
+              ++e.pending_payload_confirmations;
+            }
+          } else {
+            e.pending_payload_fp = fp;
+            e.pending_payload_confirmations = 1;
+          }
+          fp_new = e.pending_payload_confirmations >= 2;
+          if (!fp_new) {
+            // Verify the candidate promptly. This keeps a completed stream
+            // responsive while refusing one-frame/mid-copy fingerprints.
+            e.recheck_frame = std::min(e.recheck_frame, frame_number + 2);
+          }
+        } else {
+          e.pending_payload_fp = 0;
+          e.pending_payload_confirmations = 0;
+        }
         if (trm) {
           REXLOG_INFO(
               "tex-trace: f{} obj={:08X} poll key={:016X} fp={:016X} "
@@ -8733,9 +9142,6 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         site.words_key = cur_key;
         site.area = cur_area;
         site.downgrade_since = 0;
-        if (!g_r.tex_pending_first.empty()) {
-          g_r.tex_pending_first.erase(tex_ptr);
-        }
         return t;
       }
       if (tex_pending) {
@@ -8774,20 +9180,6 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
             : nullptr;
     if (diffuse == nullptr) {
       diffuse = resolve_texture(item.diffuse_tex, 0);
-      if (diffuse == &g_r.white && tex_pending && item.diffuse_tex != 0 &&
-          !item.retained) {
-        // Brand-new content, first decode in flight, and no previous mip
-        // cached to serve: draw NOTHING for a short window instead of a
-        // white flash: the emulated pop-in semantics (the game shows
-        // streamed content only once its data is ready). Bounded so a
-        // permanently failing texture still falls back to visible white.
-        const auto [pit, fresh] =
-            g_r.tex_pending_first.try_emplace(item.diffuse_tex, frame_number);
-        if (frame_number - pit->second < 20) {
-          g_skip_new.fetch_add(1, std::memory_order_relaxed);
-          return;
-        }
-      }
     }
     const GuestTexture* lightmap =
         item.lightmap_tex != 0 && REXCVAR_GET(skate3_native_render_scene_lightmaps)
@@ -8830,7 +9222,29 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     // Bone palette upload for skinned items; tint.g flags skinning.
     bool bones_bound = false;
-    if (item.skinned && !item.bones.empty()) {
+    const CharacterFadeUniformReservation* fade_uniform = nullptr;
+    if (shared_body_uniforms) {
+      const uint64_t palette_bytes = item.skinned
+          ? uint64_t(item.bones.size()) * sizeof(float) : 0u;
+      bool newly_reserved = false;
+      fade_uniform = &fade_uniforms.Reserve(
+          &item, g_r.bone_ring_offset, palette_bytes,
+          RendererState::kBoneRegionSize, &newly_reserved);
+      if (!fade_uniform->valid) {
+        // Cache failure too: never establish depth without the matching
+        // color pass, or draw either pass with a different fallback pose.
+        cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region);
+        return;
+      }
+      if (newly_reserved && palette_bytes != 0) {
+        std::memcpy(g_r.bone_ring_cpu + bone_region + fade_uniform->bone_offset,
+                    item.bones.data(), size_t(palette_bytes));
+      }
+      if (item.skinned && !item.bones.empty()) {
+        cmd->SetBufferSrv(3, g_r.bone_ring, bone_region + fade_uniform->bone_offset);
+        bones_bound = true;
+      }
+    } else if (item.skinned && !item.bones.empty()) {
       const uint32_t bytes = uint32_t(item.bones.size() * sizeof(float));
       const uint32_t offset = (g_r.bone_ring_offset + 255u) & ~255u;
       if (offset + bytes <= RendererState::kBoneRegionSize) {
@@ -8882,19 +9296,34 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // char_rows[14*4+1] stays 0 when the capture failed validation, which
     // keeps the item on the legacy empirical shading.
     constants[39] = 0.0f;
-    if (debug_mode == 0 && item.char_family != 0 &&
-        item.char_rows[14 * 4 + 1] > 0.0f) {
+    // Reset b2 for world and debug draws, including failed lighting reads.
+    cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region);
+    const bool character_lighting = debug_mode == 0 && item.char_family != 0 &&
+                                    item.char_rows[14 * 4 + 1] > 0.0f;
+    if (debug_mode == 0 && item.hall_of_meat) {
       const uint32_t offset = (g_r.bone_ring_offset + 255u) & ~255u;
-      // 18 float4 rows = 288 bytes -> a 512-byte slot keeps the next
-      // allocation 256-aligned (CBV offset requirement).
-      if (offset + 512u <= RendererState::kBoneRegionSize) {
-        std::memcpy(g_r.bone_ring_cpu + bone_region + offset, item.char_rows,
-                    sizeof(item.char_rows));
-        g_r.bone_ring_offset = offset + 512u;
-        cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region + offset);
+      if (offset + 512u > RendererState::kBoneRegionSize) return;
+      // b2 is the existing character constant slot, used only by ps_hom
+      // for these six draw-time rows. Clear its full declared footprint.
+      float* dst = reinterpret_cast<float*>(g_r.bone_ring_cpu + bone_region + offset);
+      std::fill_n(dst, 76, 0.0f);
+      std::memcpy(dst, item.hom_rows, sizeof(item.hom_rows));
+      g_r.bone_ring_offset = offset + 512u;
+      cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region + offset);
+    } else if (character_lighting || body_fade.eligible) {
+      const uint32_t offset = fade_uniform != nullptr
+          ? fade_uniform->char_offset : (g_r.bone_ring_offset + 255u) & ~255u;
+      if (offset + 512u > RendererState::kBoneRegionSize) return;
+      float* rows = reinterpret_cast<float*>(g_r.bone_ring_cpu + bone_region + offset);
+      std::fill_n(rows, 76, 0.0f);
+      if (character_lighting) {
+        std::memcpy(rows, item.char_rows, sizeof(item.char_rows));
         constants[39] = item.char_rows[14 * 4 + 1];
         g_char_drawn.fetch_add(1, std::memory_order_relaxed);
       }
+      WriteCharacterBodyFadeOverride(body_fade, rows + 72);
+      if (fade_uniform == nullptr) g_r.bone_ring_offset = offset + 512u;
+      cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region + offset);
     }
     // cam_pos.w = -family selects the exact world-material branch. Gated on
     // the frame rows being captured (scene.shadow_valid carries the scene
@@ -8905,7 +9334,10 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         // Fam 14 needs the frame's scroll rows (time + multiplier); the
         // tone chain would multiply by zero without them; the legacy
         // shading covers the capture-less frames.
-        (item.env_family != 14 || scene.scroll_valid)) {
+        (item.env_family != 14 || scene.scroll_valid) &&
+        // Fam 20 (traffic light lamps) needs its family's captured lamp rows.
+        (item.env_family != 20 ||
+         (item.traffic_light != 0 && scene.traffic_valid[item.traffic_light - 1]))) {
       constants[39] = -float(item.env_family);
     }
     // cam_pos.w = -(20 + variant) selects the exact dynamicobject branch
@@ -8917,6 +9349,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       g_dynobj_drawn.fetch_add(1, std::memory_order_relaxed);
     }
     std::memcpy(constants + 40, item.tint, 4 * sizeof(float));
+    if (constants[39] > 3.5f && constants[39] < 5.5f) {
+      constants[43] = item.ropa ? 1.0f : 0.0f;
+    }
     // t3 = macro grime/crack overlay, t4 = decal art for environment.decal
     // surfaces (in-shader composite). Independent slots: decal ground/wall
     // sections carry the same macrooverlay as their non-decal neighbors, and
@@ -8926,9 +9361,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         item.macro_tex != 0 && REXCVAR_GET(skate3_native_render_scene_macro)
             ? resolve_texture(item.macro_tex, 2)
             : &g_r.white;
-    if ((item.water || item.char_family >= 6 ||
-         (item.char_family >= 1 && item.char_family <= 2)) &&
-        item.water_normal != 0) {
+    if ((item.water || item.char_family >= 1) && item.water_normal != 0) {
       // Water rides its ripple normal map in the macro slot (water never
       // carries a macro overlay; overlay.z stays 0 below so the macro
       // composite path never runs). Vehicles do the same with their DXN
@@ -8937,7 +9370,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       // stops at the door seams (the exact PS with a FLAT map reproduces
       // that artifact; with the real map it matches the emulated car).
       // Character fams 1/2 (defaultcharacter / CAC skin, face, cloth,
-      // lenses) do the same with their DXT5nm `normal` channel, the
+      // lenses) and hair do the same with their DXT5nm `normal` channel, the
       // garment crease / skin pore detail the emulated render shows;
       // overlay.z > 0 tells the char branch the map resolved.
       macro_tex = resolve_texture(item.water_normal, 3);
@@ -9241,7 +9674,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       // never take the is_decal/spec_bound paths, so the slot is theirs.
       constants[47] = char_spec;
     }
-    if (item.char_family == 1 || item.char_family == 2) {
+    const bool hair_shadow = (item.char_family == 4 || item.char_family == 5) &&
+                             g_r.world_shadow_srv != nullptr && g_r.world_shadow_in_srv;
+    if (hair_shadow) constants[47] = 1.0f;
+
+    if (item.char_family >= 1 && item.char_family <= 5) {
       // misc.y = normal/spec-map LOD bias to the console's 640p-gradient
       // mip (the fam 5/6 cube-bias rationale): at 4K the shader's UV
       // gradients pick ~1.75 mips finer than the game's own render, and
@@ -9315,6 +9752,15 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       // defaults staged above are inert, but overlay.y must not inherit
       // macro_opacity's 1.0 default when no cube resolved.
       constants[45] = cube_tex != &g_r.white_cube ? 1.0f : 0.0f;
+      // overlay.w = the normal map is DXT5nm: x in ALPHA, y in GREEN, the
+      // channels vehicle_defaultPS / vehicle_glass_defaultPS read (tf4.wy).
+      // A two-channel DXN map keeps red/green.
+      xenos::xe_gpu_texture_fetch_t normal_fetch = {};
+      normal_fetch.dword_1 = macro_tex->fetch_words[1];
+      const bool dxt5_normal = item.char_family <= 7 &&
+          macro_tex != &g_r.white &&
+          rex::graphics::GetBaseFormat(normal_fetch.format) == xenos::TextureFormat::k_DXT4_5;
+      constants[47] = dxt5_normal ? 1.0f : 0.0f;
     }
     // misc.x: alpha-blended sub-pass item (1 = transparentenvironment
     // shading, 2 = water branch); fog rides in misc.yzw (ramp) and the
@@ -9346,6 +9792,16 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       constants[48] = ou - std::floor(ou);
       constants[49] = ov - std::floor(ov);
       constants[50] = scene.scroll_rows[1];
+    } else if (item.env_family == 20 && constants[39] < -19.5f) {
+      // Traffic light lamps (fam 20): mat_tint = the game's lamp state for
+      // this lamp's family (vs_main picks the lit or unlit UV from it),
+      // misc.z = m_params[0].y, misc.w = the exposure g_envattributes[2].x.
+      const float* rows = scene.traffic_rows[item.traffic_light - 1];
+      std::memcpy(constants + 40, rows, 4 * sizeof(float));
+      constants[48] = 0.0f;
+      constants[49] = 0.0f;
+      constants[50] = rows[4];
+      constants[51] = rows[5];
     } else if (v2_flags != 0) {
       // misc.z = the v2 material bind flags, misc.w = detailNormalUVScale
       // (opaque fams 1-4 and the dynobj families; see the v2 blocks above).
@@ -9449,7 +9905,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // SSR: record reflective items, env fams 5/6/13 on their exact branch
     // with live spec masks (the reflection mask rides t4.z), plus water,
     // for the reflection G-buffer pass after the scene pass.
-    if (ssr_on && !item.skinned &&
+    if (ssr_on && !item.hall_of_meat && !item.skinned &&
         (item.water ||
          ((item.env_family == 5 || item.env_family == 6 ||
            item.env_family == 13) &&
@@ -9464,6 +9920,14 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       si.item = &item;
       ssr_items.push_back(si);
     }
+    if (debug_mode == 0 && item.hall_of_meat) {
+      // vs_hom computes the retail fog per vertex, then the PS interpolates
+      // it. These root fields are unused by ordinary HoM geometry.
+      constants[43] = item.hom_rows[23];
+      constants[49] = item.hom_rows[16];
+      constants[50] = item.hom_rows[17];
+      constants[51] = item.hom_rows[18];
+    }
     if (prof_items) {
       di_t3 = PerfClock::now();
     }
@@ -9477,7 +9941,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // or spec masks there).
     nrhi::TextureView* t4_view =
         (v2_flags & 8u) != 0 ? g_r.world_shadow_srv : decal_tex->srv;
-    if (normal_paired || t4_view != decal_tex->srv) {
+    if (hair_shadow) {
+      cmd->SetTexturePair(5, decal_tex->srv, g_r.world_shadow_srv);
+    } else if (normal_paired || t4_view != decal_tex->srv) {
       cmd->SetTexturePair(5, t4_view,
                           normal_paired ? pair_normal->srv : g_r.white.srv);
     } else {
@@ -9508,7 +9974,10 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // from the ring (evicted / decode in flight) renormalize over what IS
     // present when at least half the kernel's weight survives.
     VbBinding item_vbv = buffers.vb_view;
-    if (item.ropa && item.shape_count > 0 &&
+    const auto prepared_fade_vb = fade_ropa_bindings.find(&item);
+    if (shared_body_uniforms && prepared_fade_vb != fade_ropa_bindings.end()) {
+      item_vbv = prepared_fade_vb->second;
+    } else if (item.ropa && item.shape_count > 0 &&
         REXCVAR_GET(skate3_native_render_scene_ropa_blend)) {
       const std::vector<float>* gv[DrawItem::kShapeGens] = {};
       float gw[DrawItem::kShapeGens] = {};
@@ -9615,6 +10084,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         }
       }
     }
+    // The visibility and color passes bind the same cloth upload.
+    if (shared_body_uniforms && item.ropa) fade_ropa_bindings.try_emplace(&item, item_vbv);
     cmd->SetVertexBuffer(item_vbv.buffer, item_vbv.offset, item_vbv.size_bytes,
                          item_vbv.stride);
     cmd->SetIndexBuffer(buffers.ib_view.buffer, buffers.ib_view.offset,
@@ -9760,17 +10231,14 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     return d2;
   };
   std::vector<const DrawItem*> transparent_items;
-  // Mid-fade entity items (see CharFadeAlpha / pso_fade): blended but with
-  // z-write ON, drawn at the HEAD of the blended sub-pass; they behave like
-  // main-pass objects whose glass/hair still composites over them, and depth
-  // writes stop their own overlapping pieces (skin under clothes, far-side
-  // doors/wheels through the body shell) from double-blending into an x-ray.
-  const auto char_fade_zwrite = [&](const DrawItem& it) {
-    return debug_mode == 0 && it.char_rows[14 * 4 + 1] > 0.0f &&
-           (it.char_family == 1 || it.char_family == 2 ||
-            it.char_family == 3 || it.char_family == 6) &&
-           REXCVAR_GET(skate3_native_render_scene_entity_fade) &&
-           CharFadeAlpha(it) < 0.999f;
+  std::vector<const DrawItem*> hom_items;
+  // Solid body opacity uses shared visibility; hair and glass remain sorted.
+  const auto char_fade_body = [&](const DrawItem& it) {
+    const auto fade = ResolveCharacterBodyFade(
+        it.char_family, it.char_alpha, it.lw_alpha,
+        it.char_rows[14 * 4 + 1], it.char_rows[14 * 4],
+        debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade));
+    return fade.eligible && fade.opacity < 0.999f;
   };
   // Occlusion cull: statics provably hidden behind already-rendered
   // geometry skip the color pass entirely (every scene.items consumer that
@@ -9836,6 +10304,17 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                          (item.decal ? 64u : 0u));
       ring_map.emplace(&item, uint32_t(ring_frame->items.size()));
       ring_frame->items.push_back(ri);
+    }
+    const auto stamp_route = [&](uint8_t route) {
+      if (ring_frame != nullptr) {
+        const auto rit = ring_map.find(&item);
+        if (rit != ring_map.end()) ring_frame->items[rit->second].route = route;
+      }
+    };
+    if (debug_mode == 0 && item.hall_of_meat) {
+      hom_items.push_back(&item);
+      stamp_route(4);
+      continue;
     }
     // Hair with a validated lighting capture joins the sorted alpha
     // sub-pass (strand coverage blend, depth test on / z-write off, the
@@ -9967,21 +10446,13 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       }
       continue;
     }
-    const bool char_fade_blend = char_fade_zwrite(item) && !fade_blink;
+    const bool char_fade_blend = char_fade_body(item) && !fade_blink;
     // environment.reflective_trans (fam 13): blended glass canopies, joins
     // the sorted alpha sub-pass whenever its exact branch is live (same
     // shadow_valid gate as cam_pos.w = -fam; the legacy fallback renders it
     // opaque exactly as before classification).
     const bool refl_trans_blend =
         item.env_family == 13 && scene.shadow_valid;
-    const auto stamp_route = [&](uint8_t route) {
-      if (ring_frame != nullptr) {
-        const auto rit = ring_map.find(&item);
-        if (rit != ring_map.end()) {
-          ring_frame->items[rit->second].route = route;
-        }
-      }
-    };
     // Occlusion cull (statics only; same classifiability gate as the
     // profiler): the 1 m depth margin on top of the conservative bbox test
     // keeps reveal edges safe at speed - deeply hidden mass sits many
@@ -10045,16 +10516,25 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     std::stable_sort(opaque_items.begin(), opaque_items.end(),
                      [](const auto& a, const auto& b) { return a.first < b.first; });
   }
+  opaque_scene_pass = true;
   for (const auto& [dist, item] : opaque_items) {
     timed_draw(*item);
   }
+  opaque_scene_pass = false;
   if (!transparent_items.empty() && g_r.pso_transparent != nullptr) {
+    const bool fade_visibility = use_depth && g_r.pso_fade_depth != nullptr &&
+                                 g_r.pso_fade != nullptr;
+    if (fade_visibility) {
+      cmd->SetPipeline(g_r.pso_fade_depth);
+      for (const DrawItem* item : transparent_items) {
+        if (char_fade_body(*item)) timed_draw(*item);
+      }
+    }
     std::stable_sort(transparent_items.begin(), transparent_items.end(),
                      [&](const DrawItem* a, const DrawItem* b) {
-                       // Fading entities (z-write blend) draw before every
-                       // z-write-off blend so hair/glass composite over them.
-                       const bool fa = char_fade_zwrite(*a);
-                       const bool fb = char_fade_zwrite(*b);
+                       // Body visibility is complete; hair and glass composite afterward.
+                       const bool fa = char_fade_body(*a);
+                       const bool fb = char_fade_body(*b);
                        if (fa != fb) {
                          return fa;
                        }
@@ -10063,8 +10543,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     cmd->SetPipeline(use_depth ? g_r.pso_transparent : g_r.pso_nodepth);
     nrhi::Pipeline* blend_bound = use_depth ? g_r.pso_transparent : g_r.pso_nodepth;
     for (const DrawItem* item : transparent_items) {
-      // Mid-fade entity pieces: alpha blend with z-write ON (see pso_fade).
-      if (use_depth && g_r.pso_fade != nullptr && char_fade_zwrite(*item)) {
+      // Blend only samples at the established nearest body surface.
+      if (fade_visibility && char_fade_body(*item)) {
         if (blend_bound != g_r.pso_fade) {
           cmd->SetPipeline(g_r.pso_fade);
           blend_bound = g_r.pso_fade;
@@ -10112,6 +10592,19 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       }
       timed_draw(*item);
     }
+  }
+  if (!hom_items.empty() && g_r.pso_hom != nullptr &&
+      EnsureHallOfMeatDepth(context)) {
+    // Keep the scene binding layout and its frame CBV live. Only the DSV
+    // changes: skeleton depth never contaminates AO, SSR, or photo depth.
+    cmd->ClearDepth(g_r.hom_depth, 1.0f);
+    cmd->SetRenderTargets(scene_color, g_r.hom_depth);
+    cmd->SetPipeline(g_r.pso_hom);
+    scene_pso_bound = g_r.pso_hom;
+    for (const DrawItem* item : hom_items) timed_draw(*item);
+    cmd->SetRenderTargets(scene_color, use_depth ? g_r.depth : nullptr);
+    cmd->SetPipeline(use_depth ? g_r.pso : g_r.pso_nodepth);
+    scene_pso_bound = use_depth ? g_r.pso : g_r.pso_nodepth;
   }
   g_pw_items.Add(perf_ns_since(items_t0));
   g_pw_pre.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -10339,9 +10832,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       uint32_t(frame_number % RendererState::kUiRegions) * RendererState::kUiRegionSize;
   uint32_t ui_offset = 0;
 
-  // In-world neon splines (waypoint arrows / marker beams): replayed inside
-  // the scene pass, depth-tested against the world like the emulated frame,
-  // in submission order (darken backdrop passes precede the additive glow).
+  // Splines retain world depth/MSAA and guest draw order. HDR keeps their
+  // gamma-space blends in a separate layer until the scene is tone mapped.
   uint32_t drawn_spline = 0;
   if (REXCVAR_GET(skate3_native_render_scene_splines) &&
       g_r.pso_spline_default != nullptr && g_r.ui_ring_cpu != nullptr) {
@@ -10349,6 +10841,14 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     {
       std::lock_guard<std::mutex> lock(g_2d_mutex);
       scene_spline = g_scene_spline;
+    }
+    if (hdr_on && !scene_spline.empty()) {
+      if (!EnsureSplineLayer(context)) {
+        return false;
+      }
+      const float clear[4] = {};
+      cmd->ClearRenderTarget(g_r.spline_layer, clear);
+      cmd->SetRenderTargets(g_r.spline_layer, use_depth ? g_r.depth : nullptr);
     }
     for (const SplineDraw& s : scene_spline) {
       const uint32_t bytes = uint32_t(s.verts.size());
@@ -10385,6 +10885,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cmd->Draw(s.count, 0);
       ui_offset += bytes;
       ++drawn_spline;
+    }
+    if (hdr_on && !scene_spline.empty()) {
+      cmd->SetRenderTargets(scene_color, use_depth ? g_r.depth : nullptr);
     }
   }
 
@@ -10562,11 +11065,26 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                            scissor);
   }
 
+  if (hdr_on && drawn_spline != 0) {
+    cmd->Barrier(g_r.spline_layer, nrhi::ResourceState::kRenderTarget,
+                 nrhi::ResourceState::kPixelShaderResource);
+    cmd->FlushBarriers();
+    cmd->SetRenderTargets(context.guest_output, nullptr);
+    cmd->SetPipeline(g_r.pso_spline_composite);
+    cmd->SetTexture(1, g_r.spline_layer_srv);
+    cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+    cmd->Draw(3, 0);
+    cmd->Barrier(g_r.spline_layer, nrhi::ResourceState::kPixelShaderResource,
+                 nrhi::ResourceState::kRenderTarget);
+    cmd->FlushBarriers();
+  }
+
   // ---- Photo-editor postfx chain (photo_fx.hlsl: exact ucode ports) ----
   // While the photo-mission photo editor is up and every pass's live
   // constants were captured this frame, apply the game's own chain over the
   // resolved native frame: depth pack -> visualfx (grade/vignette/CoC) ->
   // DOF downsample -> tap9dofMotionBlur -> tap9dof -> uber -> fisheye.
+  bool photo_fx_applied = false;
   if (scene.photo_fx.valid &&
       REXCVAR_GET(skate3_native_render_scene_photo_native) &&
       EnsurePhotoFxPipeline(context)) {
@@ -10909,6 +11427,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cmd->SetConstantBuffer(0, g_r.pfx_cb, fill_cb(kPfxFisheye));
       pfx_bind_all(g_r.pfx_srv[1], W, vig_slot, W, g_r.pfx_srv[6], W, W, W);
       cmd->Draw(3, 0);
+      photo_fx_applied = true;
 
       // 8b) Debug view (photo_native_debug): overwrite the output with the
       //     visualfx CoC map (mode 1) or the packed-depth reconstruction
@@ -10965,6 +11484,88 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
             "vignette {}, grain {})",
             accum_mode, vig_slot == W ? "WHITE-fallback" : "resolved",
             grain_slot == W ? "WHITE-fallback" : "resolved");
+      }
+    }
+  }
+
+  // The final gameplay/replay lens effect are draw-driven,
+  // independent of the editor chain and of a retained world FrameScene.
+  // The current guest frame publishes kNone when no such draw occurred.
+  const FrameScene::ScreenFx screen_fx = GetScreenFxSnapshot();
+  if (!photo_fx_applied && ScreenFxCaptureValid(screen_fx) &&
+      g_r.output_srv_slot != nullptr) {
+    nrhi::Pipeline* fx_pso = EnsureScreenFxPipeline(context, screen_fx);
+    if (fx_pso != nullptr) {
+      const GuestTexture* vignette =
+          resolve_2d_texture(screen_fx.fetch[2], /*force_inline=*/true);
+      // A white fallback is not neutral for the vignette equation.
+      // Apply only when its captured texture has decoded.
+      if (vignette != nullptr && vignette != &g_r.white && vignette->valid &&
+          vignette->srv != nullptr) {
+        const uint64_t cb_offset =
+            uint64_t(frame_number % RendererState::kScreenFxCbRegions) *
+            RendererState::kScreenFxCbSlice;
+        uint8_t* dst = g_r.screen_fx_cb_ptr + cb_offset;
+        std::memset(dst, 0, RendererState::kScreenFxCbSlice);
+        float* rows = reinterpret_cast<float*>(dst);
+        std::memcpy(rows, screen_fx.ps, sizeof(screen_fx.ps));
+        std::memcpy(rows + 240 * 4, screen_fx.vs, sizeof(screen_fx.vs));
+        // Host-only sampling row: a captured BaseMap fetch must stay at
+        // its minimum mip even if the native texture cache generated an
+        // otherwise-unused mip chain. Negative values retain implicit LOD.
+        rows[248 * 4] = ScreenFxBaseMapLod(screen_fx.fetch[0]);
+        rows[248 * 4 + 1] = ScreenFxBaseMapLod(screen_fx.fetch[2]);
+        // The fullscreen triangle already samples pixel centers. Recognize
+        // the captured half-texel pair from the source texture dimensions;
+        // arbitrary small authored translations must remain intact.
+        const float source_w = float((screen_fx.fetch[0][2] & 0x1FFFu) + 1u);
+        const float source_h =
+            float(((screen_fx.fetch[0][2] >> 13) & 0x1FFFu) + 1u);
+        if (screen_fx.scaled_uv &&
+            std::fabs(rows[242 * 4] - 0.5f / source_w) < 1.0e-7f &&
+            std::fabs(rows[242 * 4 + 1] - 0.5f / source_h) < 1.0e-7f) {
+          rows[242 * 4] = rows[242 * 4 + 1] = 0.0f;
+        }
+        nrhi::TextureView* views[3] = {
+            g_r.output_srv_slot, g_r.white.srv, g_r.white.srv};
+        cmd->Barrier(context.guest_output, nrhi::ResourceState::kRenderTarget,
+                     nrhi::ResourceState::kPixelShaderResource);
+        cmd->FlushBarriers();
+        cmd->SetRenderTargets(g_r.screen_fx_input, nullptr);
+        cmd->SetBindingLayout(g_r.screen_fx_layout);
+        cmd->SetConstantBuffer(0, g_r.screen_fx_cb, cb_offset);
+        cmd->SetTextures(1, views, 3);
+        cmd->SetViewport(viewport);
+        cmd->SetScissor(scissor);
+        cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+        cmd->SetPipeline(g_r.screen_fx_copy_pso);
+        cmd->Draw(3, 0);
+        cmd->Barrier(g_r.screen_fx_input, nrhi::ResourceState::kRenderTarget,
+                     nrhi::ResourceState::kPixelShaderResource);
+        cmd->Barrier(context.guest_output,
+                     nrhi::ResourceState::kPixelShaderResource,
+                     nrhi::ResourceState::kRenderTarget);
+        cmd->FlushBarriers();
+        views[0] = g_r.screen_fx_input_srv;
+        views[2] = vignette->srv;
+        cmd->SetRenderTargets(context.guest_output, nullptr);
+        cmd->SetTextures(1, views, 3);
+        cmd->SetPipeline(fx_pso);
+        cmd->Draw(3, 0);
+        cmd->Barrier(g_r.screen_fx_input,
+                     nrhi::ResourceState::kPixelShaderResource,
+                     nrhi::ResourceState::kRenderTarget);
+        cmd->FlushBarriers();
+        // Later photo-grab/blur/HUD passes use the main scene layout.
+        cmd->SetBindingLayout(g_r.layout);
+        if (g_r.shadow_cb != nullptr) {
+          const uint32_t frame_cb_offset =
+              uint32_t(frame_number % RendererState::kShadowCbRegions) *
+              RendererState::kShadowCbSlice;
+          cmd->SetConstantBuffer(6, g_r.shadow_cb, frame_cb_offset);
+        }
+        cmd->SetConstantBuffer(9, g_r.bone_ring, bone_region);
+        cmd->SetPipeline(use_depth ? g_r.pso : g_r.pso_nodepth);
       }
     }
   }
@@ -11610,4 +12211,3 @@ void ResetSceneFailure() {}
 }  // namespace skate3::native_scene
 
 #endif  // REX_HAS_D3D12 || REX_HAS_VULKAN
-

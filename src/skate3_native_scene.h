@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "native/screen_fx.h"
+
 namespace skate3::native_scene {
 
 struct DrawEntry {
@@ -115,6 +117,13 @@ struct DrawItem {
   // without it fall back to the legacy empirical character shading.
   uint8_t char_family = 0;
   float char_rows[72] = {};
+  // defaulthom_defaultPS: the Hall of Meat bones are an unlit overlay,
+  // with per-draw injury tint/fresnel and fog rather than CAC lighting.
+  // This is a draw-time shader classification; an ordinary body mesh
+  // never enters the overlay merely because its material is a character.
+  bool hall_of_meat = false;
+  // PS c1..c4 (material, bone color, color parameters), VS c5/c6 (fog).
+  float hom_rows[24] = {};
   // Hair strand coverage: the hair mesh's "alpha" channel texture, sampled
   // at the SECOND texcoord (raw float2); hair renders alpha-blended in the
   // sorted sub-pass (the opaque path is the blocky-helmet look).
@@ -183,6 +192,9 @@ struct DrawItem {
   // rides the same hair_alpha_tex/decal-slot plumbing (ch_misc.z > 0
   // signals the PS fam-2 branch to take alpha from t4@uv2).
   bool char_alpha = false;
+  // character.default_light (defaultcharacter_light): no shadow receive and
+  // no N.L gate on key specular (signalled via ch_amb.b > 0.5 on fam 1).
+  bool char_noshadow = false;
   // The game submitted this ctx through an ortho (shadow caster-cascade)
   // bank this frame; the game's caster list is PER-PIECE (the CAS trucker
   // hat never enters the shadow passes) and the native atlas pass mirrors
@@ -218,8 +230,11 @@ struct DrawItem {
   // 12 = incandescent.default, 13 = environment.reflective_trans
   // (transparentenvironmentreflective: blended glass, alpha sub-pass),
   // 14 = incandescent.backlituvscroll (scrollincandescent: the emissive
-  // time-scrolled LED chyron band).
+  // time-scrolled LED chyron band), 20 = trafficlight.one / .two (signal
+  // lamps whose lit/unlit UV follows FrameScene::traffic_rows).
   uint8_t env_family = 0;
+  // trafficlight.one (1) / trafficlight.two (2) family selector for env_family 20.
+  uint8_t traffic_light = 0;
   // dynamicobject.fx family (movable props: dispensers, dumpsters, benches,
   // cans, ...). 0 = not a dynamic object, 1 = dynamicobject.default,
   // 2 = dynamicobject.alphatest. These are rigid model-space props with per-
@@ -328,6 +343,8 @@ struct FrameScene {
   // sun-derived features (the native static sun-shadow map) must stand down
   // there instead of shading a sunless interior with an outdoor sun.
   bool shadow_fresh = false;
+  uint64_t shadow_capture_frame = 0;
+  uint64_t shadow_age = 0;
   // Extended to c0..c11: c10.x = scene exposure (2.5), c11.y = the material
   // multiplier (1.0), consumed by the exact world-shading tone chain.
   float shadow_rows[48] = {};
@@ -366,6 +383,11 @@ struct FrameScene {
   // Consumed by the fam-14 branch (the scrolling LED chyron).
   bool scroll_valid = false;
   float scroll_rows[2] = {};
+  // trafficlight.one / .two lamp rows: [0..3] = VS c7 (g_TrafficLightsStatus_1/_2,
+  // 0 dark / 2 lit per lamp component), [4] = PS c3.y (m_params[0].y),
+  // [5] = PS c2.x (g_envattributes[2].x exposure).
+  bool traffic_valid[2] = {};
+  float traffic_rows[2][6] = {};
   // dynamicobject.fx frame-global lighting rows, captured from a
   // dynamicobject/alphatestdynamicobject PS bank (debug-path classified):
   // [0..2] sun direction (PS c9), [3] scene exposure (c13.x),
@@ -437,6 +459,10 @@ struct FrameScene {
     uint32_t grain_fetch[6] = {};
   };
   PhotoFx photo_fx;
+  // Final lens/vignette draw, captured independently of the photo
+  // editor's complete chain. GetScreenFxSnapshot also publishes it during
+  // frames that retain the previous world scene.
+  using ScreenFx = ScreenFxState;
   std::vector<DrawItem> items;
   // MeshContexts the build-side occlusion skip left out of `items` this
   // frame (see skate3_native_render_scene_occlusion_cull_build): the
@@ -444,6 +470,10 @@ struct FrameScene {
   // keeps excluding them between their staggered rebuild frames.
   std::vector<uint32_t> occl_build_skipped;
 };
+
+// Current guest frame's final screen effect. Published even when the
+// world scene is held or absent; no matching draw publishes kNone.
+FrameScene::ScreenFx GetScreenFxSnapshot();
 
 // One frame submission record from the hook layer (see RenderMeshRecord).
 struct SubmitRecord {

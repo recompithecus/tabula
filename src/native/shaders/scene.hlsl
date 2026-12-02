@@ -45,15 +45,16 @@ cbuffer CH : register(b2) {
   float4 ch_light;  // xyz = sun direction, w = hair fresnel power
   float4 ch_key;    // rgb = key (sun) color, w = exposure
   float4 ch_amb;    // rgb = flat ambient, w = SH ambient multiplier / hair ambient
-  float4 ch_sh[9];  // SH irradiance rows, pre-scaled (see capture);
+  float4 ch_sh[9];  // SH irradiance; hair uses rows 0..2 for world shadows;
                     // vehicles keep spec color + power in row 0 instead
-  float4 ch_tintA;  // CAC diffuse tint / livingworld red-mask tint (w = apply)
+  float4 ch_tintA;  // CAC tint / livingworld red tint; hair multiplier x, shadow floor w
   float4 ch_tintB;  // livingworld blue-mask tint / hair fresnel tint (w = strand-alpha scale)
   float4 ch_misc;   // x = alpha out, y = family, z = lens-alpha flag,
                     // w = rim fresnel power
   float4 ch_ks;     // rgb = key spec color, w = power (0 = spec rows absent)
   float4 ch_rs;     // rgb = rim spec color, w = power
   float4 ch_rim;    // rgb = rim light color, w = key-spec fresnel power
+  float4 ch_body_fade;  // zw = independent body opacity / override flag
 };
 Texture2D<float4> diffuse : register(t0);
 Texture2D<float4> lightmap : register(t1);
@@ -97,19 +98,30 @@ struct VSOut {
   // tangent handedness sign. Rides the static meshes' otherwise-unused
   // blend-weight bytes (see DecodeMesh).
   float4 tanb : TEXCOORD5;
+  float3 hair_tangent : TEXCOORD6;
 };
+float3 UnpackHairAxis(float packed) {
+  uint word = asuint(packed);
+  return float3(int(word << 21) >> 21, int(word << 10) >> 21,
+                int(word) >> 22) / float3(1023.0, 1023.0, 511.0);
+}
 VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1,
               float4 bw : BLENDWEIGHT0, uint4 bi : BLENDINDICES0,
               float3 nrm : NORMAL0, float2 uv3 : TEXCOORD2) {
   VSOut o;
   float4 mp = float4(p, 1.0);
   float3 n = nrm;
+  // Hair has no decal UV. Its spare words retain the authored packed T/B.
+  bool hair_frame = cam_pos.w > 3.5 && cam_pos.w < 5.5;
+  float3 ht = hair_frame ? UnpackHairAxis(uv3.x) : 0.0;
+  float3 hb = hair_frame ? UnpackHairAxis(uv3.y) : 0.0;
   // tint.g > 0 marks a skinned item: the bone palette (row-vector matrices)
   // maps model space to world space; mvp is then just view*proj.
   float wsum = dot(bw, float4(1, 1, 1, 1));
   if (tint.g > 0.0 && wsum > 0.001) {
     float3 skinned = float3(0, 0, 0);
     float3 sn = float3(0, 0, 0);
+    float3 st = 0.0, sb = 0.0;
     // Guest blend indices are plain bone numbers (verified live: byte
     // streams like 02 00 03 01); bone k = palette rows 3k..3k+2.
     [unroll] for (int k = 0; k < 4; ++k) {
@@ -118,11 +130,19 @@ VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1
                                 dot(mp, bones[row + 2]));
       sn += bw[k] * float3(dot(n, bones[row].xyz), dot(n, bones[row + 1].xyz),
                            dot(n, bones[row + 2].xyz));
+      st += bw[k] * float3(dot(ht, bones[row].xyz), dot(ht, bones[row + 1].xyz),
+                           dot(ht, bones[row + 2].xyz));
+      sb += bw[k] * float3(dot(hb, bones[row].xyz), dot(hb, bones[row + 1].xyz),
+                           dot(hb, bones[row + 2].xyz));
     }
     mp = float4(skinned / wsum, 1.0);
     n = sn;
+    ht = st;
+    hb = sb;
   } else {
     n = mul(n, (float3x3)world);
+    ht = mul(ht, (float3x3)world);
+    hb = mul(hb, (float3x3)world);
   }
   o.pos = mul(mp, mvp);
   o.rpos = mul(mp, world).xyz - cam_pos.xyz;
@@ -130,6 +150,21 @@ VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1
   o.uv2 = uv2;
   o.nrm = n;
   o.uv3 = uv3;
+  // Traffic light lamps (fam 20), TrafficLightStateLookup verbatim: a lamp
+  // vertex shows its lit UV (TEXCOORD1, uv2) while component
+  // floor(TEXCOORD0.z * 4) (uv3.x, see DecodeMesh) of the game's lamp state
+  // vector (mat_tint: g_TrafficLightsStatus_1/_2) exceeds 1, else its unlit
+  // UV (TEXCOORD0.xy).
+  if (abs(cam_pos.w + 20.0) < 0.5 && tint.g == 0.0) {
+    int lamp = (int)floor(uv3.x * 4.0);
+    float state = lamp == 0 ? mat_tint.x
+                : lamp == 1 ? mat_tint.y
+                : lamp == 2 ? mat_tint.z
+                : lamp == 3 ? mat_tint.w : 0.0;
+    if (state > 1.0) {
+      o.uv = uv2;
+    }
+  }
   // Stored binormal + handedness from the blend-weight bytes (statics
   // only; skinned items use those bytes for actual weights). w passes
   // RAW: ~0 = no stored frame, ~0.39 = negative handedness, ~0.78 =
@@ -137,6 +172,25 @@ VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1
   float3 sb = bw.xyz * 2.0 - 1.0;
   o.tanb = tint.g > 0.0 ? float4(0.0, 0.0, 0.0, 0.0)
                         : float4(mul(sb, (float3x3)world), bw.w);
+  o.hair_tangent = ht;
+  if (hair_frame && dot(ht, ht) > 0.01 && dot(hb, hb) > 0.01) {
+    // Ropa skins its authored N; ordinary hair derives N after skinning T/B.
+    o.nrm = mat_tint.w > 0.5 ? n : cross(ht, hb);
+    o.tanb = float4(hb, 1.0);
+  }
+  return o;
+}
+// HoM's VS computes distance fog per vertex. The otherwise-unused uv3
+// interpolator carries factor/transmittance to ps_hom, preserving the
+// guest interpolation across triangles (including distant ragdolls).
+VSOut vs_hom(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1,
+             float4 bw : BLENDWEIGHT0, uint4 bi : BLENDINDICES0,
+             float3 nrm : NORMAL0, float2 uv3 : TEXCOORD2) {
+  VSOut o = vs_main(p, uv, uv2, bw, bi, nrm, uv3);
+  float fb = saturate(length(o.rpos) * misc.y + misc.z);
+  // Xenos D3D9 multiply-by-zero semantics make pow(0,0) equal one.
+  float f = misc.w == 0.0 ? 1.0 : pow(fb, misc.w);
+  o.uv3 = float2(f, 1.0 - f * mat_tint.w);
   return o;
 }
 // ---- Graphics build-up showcase -------------------------------------------
@@ -180,6 +234,7 @@ bool ShowcaseLayerOn(float px_x, int bit) {
 }
 #include "scene_shadows.hlsli"
 #include "scene_common.hlsli"
+#include "scene_hair.hlsli"
 #include "scene_char.hlsli"
 #include "scene_dynobj.hlsli"
 #include "scene_water.hlsli"
@@ -197,7 +252,8 @@ float4 ShadePixel(VSOut i) {
   // rendered rigid (sim-active player tees, clipping their gloss alpha
   // discarded every pixel: the invisible-shirt bug; their decode writes
   // zero blend weights, so the VS skinning branch stays off).
-  if (tint.g == 0.0 && overlay.w < 0.5 && cam_pos.w > -20.5) {
+  if (tint.g == 0.0 && overlay.w < 0.5 && cam_pos.w > -20.5 &&
+      ch_body_fade.w < 0.5) {
     // environment.transparent alpha-tests its SQUARED alpha at ref 16/255
     // (transparentenvironment.xml: ALPHAREF 16, PS outputs a = diffuse.a^2).
     // Exact env families (cam_pos.w < 0) use the game's world ALPHAREF 30.
@@ -207,7 +263,9 @@ float4 ShadePixel(VSOut i) {
     // it alpha-BLENDS in the sorted sub-pass. Fam 14 (scrollincandescent)
     // never alpha-tests either (its technique sets no test state, and its
     // PS ignores the diffuse alpha entirely).
-    if (cam_pos.w > -12.5 || cam_pos.w < -14.5) {
+    // Fam 14 (scrollincandescent) and fam 20 (trafficlight) never alpha-test.
+    if ((cam_pos.w > -12.5 || cam_pos.w < -14.5) &&
+        abs(cam_pos.w + 20.0) > 0.5) {
       float aref = cam_pos.w < -0.5 ? 0.1176 : 0.35;
       clip(misc.x > 0.0 ? albedo.a * albedo.a - 0.0627 : albedo.a - aref);
     }
@@ -272,6 +330,13 @@ float4 ShadePixel(VSOut i) {
     float3 lin;
     float out_a = 1.0;
     bool reduced_tone = false;
+    if (fam > 19.5 && fam < 20.5) {
+      // trafficlight_one/two_defaultPS (the signal lamps): raw lamp texture
+      // (never linearized) x m_params[0].y (misc.z), world fog, exposure
+      // g_envattributes[2].x (misc.w), tone; alpha = D.a. The VS already
+      // selected the lit or unlit lamp UV.
+      return ToneOut((albedo.rgb * misc.z * fog_a + fog_rgb) * misc.w, albedo.a, false);
+    }
     // Water families (30 flowingwateralpha / 31 ocean /
     // 32 oceanreflection): exact ports in scene_water.hlsli.
     if (fam > 29.5 && fam < 30.5) {
@@ -440,8 +505,8 @@ float4 ShadePixel(VSOut i) {
         // mirror-sharp glass).
         wn = normalize(vnd_raw.x * kt + vnd_raw.y * kb +
                        wn * max(vnd_raw.z, 0.05));
-        kd = (vnd.x * 0.58 * sign(dot(kt, sh_sun.xyz)) +
-              vnd.y * 0.62 * sign(dot(kb, sh_sun.xyz)) +
+        kd = (vnd.x * 0.58 * AxisSign(dot(kt, sh_sun.xyz)) +
+              vnd.y * 0.62 * AxisSign(dot(kb, sh_sun.xyz)) +
               vnd.z * 0.39) * 2.39562;
       }
       // misc.z = 3 (F12 reflection isolation): force the flat normal.
@@ -491,8 +556,8 @@ float4 ShadePixel(VSOut i) {
           // axes computed above (stored frame when the mesh carries one),
           // built from the pre-mapping geometric normal.
           float3 v56 = fam < 5.5 ? normalize(nt) : nt;
-          kd = (v56.x * 0.58 * sign(dot(kt, sh_sun.xyz)) +
-                v56.y * 0.62 * sign(dot(kb, sh_sun.xyz)) +
+          kd = (v56.x * 0.58 * AxisSign(dot(kt, sh_sun.xyz)) +
+                v56.y * 0.62 * AxisSign(dot(kb, sh_sun.xyz)) +
                 v56.z * 0.39) * 2.39562;
       }
       // Fam 13 has no kd term at all; its body is D^2 * lml * ALPHA,
@@ -637,7 +702,14 @@ float4 ShadePixel(VSOut i) {
   // its x4 linear multiplier), so the clamp maps to min(light, sqrt(s+c8))
   // per channel. A fixed-denominator curve here read pitch-black and
   // double-darkened baked shade.
-  if (sh_misc.y > 0.0 && tint.g == 0.0 && tint.b == 0.0 && misc.x == 0.0) {
+  // Gate: the frame's shadow rows are staged (sh_color.w = shadow-color
+  // luma, set whenever the rows are valid). The CSM enable (sh_misc.y)
+  // only exists on frames where a dynamic caster drew; gating the whole
+  // receive on it dropped the static sun shadow and the clamp for those
+  // single frames (the lit-up flashes). SampleCsmShadowSoft returns 1 while
+  // the CSM is off.
+  if ((sh_misc.y > 0.0 || sh_color.w > 0.0) && tint.g == 0.0 && tint.b == 0.0 &&
+      misc.x == 0.0) {
     // Uncovered positions return 1 and the min-clamp is a no-op there.
     float s = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy),
                   SampleStaticSun(i.rpos + cam_pos.xyz, i.nrm, i.pos.xy));
@@ -730,6 +802,35 @@ float4 ShadePixel(VSOut i) {
   }
   return float4(PassGamma(lit), 1.0);
 }
+// Hall of Meat (defaulthom_defaultPS): per-draw injury color/fresnel,
+// diffuse squared and the guest fog/tone chain. vs_hom preserves the
+// guest's raw UV, unnormalized skinned normal and fog interpolator.
+// b2 uses the otherwise-unused character block: ch_light/key = PS c1/c2,
+// ch_amb = i_boneClr (c3), ch_sh[0] = i_colorParams (c4),
+// ch_sh[1/2] = VS fog ramp/color (c5/c6). No sun, shadows or alpha test.
+float4 ps_hom(VSOut i) : SV_Target {
+  int mask = ShowcaseMask(i.pos.x);
+  if (mask >= 0 && ((mask & 512) == 0 || (mask & 1024) != 0)) {
+    clip(-1.0);
+  }
+  float3 d = diffuse.Sample(smp, i.uv).rgb;
+  d *= d;
+  float3 b = max(d, ch_sh[0].y) * ch_amb.rgb;
+  // Guest PS does not normalize the skinned normal; the VS supplies it.
+  float ndv = saturate(dot(normalize(-i.rpos), i.nrm));
+  float rim = ch_key.w == 0.0 ? 1.0 : pow(abs(1.0 - ndv), ch_key.w);
+  float3 k = d * (1.0 - rim) * ch_sh[0].x;
+  float3 lin = k * (d - b) + b;
+  float f = i.uv3.x;
+  float trans = i.uv3.y;
+  float3 xe = lin * (trans * ch_light.y) + f * ch_sh[2].rgb;
+  // Alpha receives the same tone function in the guest, with input
+  // 2*transmittance (0.790569 at zero fog); the postfx 1.41 fold is RGB only.
+  float ax = 2.0 * trans;
+  float at = saturate(1.0 - ax);
+  float a = sqrt(abs(0.5 * (max(ax * 0.25 + 0.75, 1.0) - at * at)));
+  return ToneOut(xe, a, false);
+}
 float4 ps_main(VSOut i) : SV_Target {
   int mask = ShowcaseMask(i.pos.x);
   // Dynamic-entities build-up layer (bit 512): entity draws (tint.a < 0,
@@ -741,6 +842,8 @@ float4 ps_main(VSOut i) : SV_Target {
     return float4(0.0, 0.0, 0.0, 0.0);
   }
   float4 c = ShadePixel(i);
+  // Body opacity remains uniform when individual lighting captures are absent.
+  if (ch_body_fade.w > 0.5) c.a = ch_body_fade.z;
   // Blackout stage (bit 1024, the showcase's opening/closing bookends and
   // the recording cut marker): every draw renders black, keeping its own
   // alpha so coverage, alpha test and blend routing stay intact.

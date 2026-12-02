@@ -5,6 +5,7 @@
 // skate3_native_scene_state.h.
 
 #include "skate3_native_scene.h"
+#include "skate3_freecam_input.h"
 
 #include "generated/skate3_init.h"
 
@@ -38,6 +39,7 @@
 
 #include "native/skate3_native_diag.h"
 #include "native/skate3_native_entity.h"
+#include "native/hall_of_meat.h"
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
@@ -1256,6 +1258,9 @@ uint32_t BSwap32(uint32_t v) {
 // fixup, never from the bank at submit-exit (a leftover identity matrix at
 // c4 validates as a plausible world and renders the prop at the origin).
 std::atomic<uint64_t> g_draw_seq{0};
+// Unlike generic character retention, an overlay must expire as soon as
+// the game stops issuing its draws (Hall of Meat toggled off).
+std::atomic<bool> g_frame_hom_seen{false};
 
 // Provenance of the last completed guest draw: (ib_obj << 32 | vb_obj) for
 // indexed 3D draws, 0 for everything else. The submit-exit capture may only
@@ -1281,7 +1286,12 @@ std::atomic<uint64_t> g_last_draw_ibvb{0};
 // mid-palette and scrambles every bone by two rows (the mangled player-shirt
 // bug). Returns the base register, or 0 when no location holds plausible
 // bone rows.
+bool ActiveHallOfMeatShader(uint8_t* base);
+
 uint32_t BankPaletteBase(uint8_t* base, uint32_t bank) {
+  // The HoM VS has a fixed c7 bone-array layout (c4 camera, c5/c6 fog).
+  // Pin the decoded shader's layout rather than scoring a possible +1 shift.
+  if (ActiveHallOfMeatShader(base)) return 7;
   const auto bone_at = [&](uint32_t reg) -> bool {
     for (int r = 0; r < 3; ++r) {
       float f[4];
@@ -2107,8 +2117,16 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.vb_bytes = BSwap32(vb_words[2]);
   item.ib_addr = BSwap32(ib_words[0]) & 0xFFFFFFFC;
   item.ib_count = BSwap32(ib_words[2]);
+  // vb_bytes need only COVER a whole number of vertices, not equal one
+  // exactly. Community custom maps (ArenaBuilder-built worlds) ship vertex
+  // buffers with a few trailing bytes past the last vertex - e.g. 43968
+  // bytes at stride 36 leaves 12 over - and requiring an exact multiple
+  // rejected the entire mesh, so the world rendered with no ground at all.
+  // Every consumer already derives the vertex count as vb_bytes / stride
+  // (integer division), so the trailing bytes are simply unused; all that
+  // is really required is room for at least one vertex.
   if (item.vb_addr == 0 || item.ib_addr == 0 || item.vb_bytes == 0 ||
-      item.ib_count == 0 || item.vb_bytes % item.stride != 0) {
+      item.ib_count == 0 || item.stride == 0 || item.vb_bytes < item.stride) {
     g_rej_geom.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
@@ -2125,6 +2143,8 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.decal_art = 0;
   item.hair = false;
   item.char_family = 0;
+  item.char_alpha = false;
+  item.char_noshadow = false;
   item.hair_alpha_tex = 0;
   item.ropa = false;
   item.decal = false;
@@ -2138,6 +2158,7 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.water_env = 0;
   item.unlit = false;
   item.env_family = 0;
+  item.traffic_light = 0;
   item.dynobj = 0;
   item.spec_tex = 0;
   item.tint[0] = item.tint[1] = item.tint[2] = item.tint[3] = 0.0f;
@@ -2294,6 +2315,7 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               // DrawItem::char_alpha; captured draw order:
               // cac_alpha draws after all opaque CAC, before hair).
               item.char_alpha = std::memcmp(sub, "alpha", 6) == 0;
+              item.char_noshadow = std::memcmp(sub, "default_light", 14) == 0;
             }
             // environment.decal / environment.decal_tileable: graffiti and
             // painted-branding overlay meshes (see DrawItem::decal).
@@ -2379,6 +2401,12 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               item.dynobj = 2;
             } else if (is("dynamicobject", 13)) {
               item.dynobj = 1;
+            }
+            // trafficlight.one / .two (signal lamps): family 20, unlit lamp
+            // texture whose lit or unlit UV follows FrameScene::traffic_rows.
+            if (is("trafficlight.one", 17) || is("trafficlight.two", 17)) {
+              item.env_family = 20;
+              item.traffic_light = mat_name[13] == 'o' ? 1 : 2;
             }
           }
           continue;
@@ -2892,6 +2920,93 @@ struct PfxCapture {
 };
 PfxCapture g_pfx_cap[kPfxPassCount] = {};
 
+namespace {
+
+void CaptureScreenFxState(uint8_t* base) {
+  // F408 binds the actual VS (tracked as g_cur_ps_obj), F150 the PS.
+  // Their constructors copy metadata after 872/40-byte object headers;
+  // the VS path is at +0x394, not inside its mutable fetch table at +0x54.
+  // Re-read both typed metadata headers and paths on recycled objects.
+  char paths[2][160] = {};
+  const uint32_t objects[2] = {
+      g_cur_ps_obj.load(std::memory_order_relaxed),
+      g_cur_vs_obj.load(std::memory_order_relaxed)};
+  constexpr uint32_t path_offsets[2] = {
+      kScreenFxVsPathOffset, kScreenFxPsPathOffset};
+  uint32_t types[2] = {}, headers[2] = {};
+  const bool have_headers =
+      GuestTryLoadU32(base, objects[0], &types[0]) &&
+      GuestTryLoadU32(base, objects[0] + kScreenFxVsHeaderOffset, &headers[0]) &&
+      GuestTryLoadU32(base, objects[1], &types[1]) &&
+      GuestTryLoadU32(base, objects[1] + kScreenFxPsHeaderOffset, &headers[1]);
+  for (unsigned i = 0; i < 2; ++i) {
+    if (objects[i] >= 0x10000) {
+      if (!GuestTryCopy(paths[i], base + objects[i] + path_offsets[i],
+                        sizeof(paths[i]) - 1)) {
+        paths[i][0] = '\0';
+      }
+    }
+  }
+  const auto variant = ClassifyScreenFxPixelShader(paths[1]);
+  const auto vertex = ClassifyScreenFxVertexShader(paths[0]);
+  if (variant == ScreenFxVariant::kNone) return;
+  // A later matching draw with missing state must not inherit a previous
+  // draw's bindings or rows, even within this same guest frame.
+  g_frame_screen_fx = {};
+  if (!have_headers ||
+      !ScreenFxShaderObjectHeadersValid(types[0], headers[0],
+                                       types[1], headers[1]) ||
+      vertex == ScreenFxVertex::kNone) {
+    return;
+  }
+
+  const uint32_t ps = g_ps_bank.load(std::memory_order_relaxed);
+  const uint32_t vs = g_vs_bank.load(std::memory_order_relaxed);
+  const uint32_t dev = g_device.load(std::memory_order_relaxed);
+  if (ps < 0x10000 || dev < 0x10000) return;
+  FrameScene::ScreenFx capture;
+  capture.variant = variant;
+  capture.scaled_uv = vertex == ScreenFxVertex::kScaled;
+  uint32_t raw_ps[3][4], raw_vs[4][4] = {}, raw_fetch[3][6];
+  if (!GuestTryCopy(raw_ps, base + ps, sizeof(raw_ps)) ||
+      !GuestTryCopy(raw_fetch, base + dev + 0x480, sizeof(raw_fetch)) ||
+      !GuestTryCopy(capture.render_states, base + dev + 0x2934,
+                    sizeof(capture.render_states)) ||
+      !GuestTryCopy(&capture.color_mask, base + dev + 0x28DC,
+                    sizeof(capture.color_mask))) {
+    return;
+  }
+  const bool have_vs = vs >= 0x10000 &&
+      GuestTryCopy(raw_vs, base + vs, sizeof(raw_vs));
+  if (capture.scaled_uv && !have_vs) return;
+  for (unsigned r = 0; r < 3; ++r) {
+    for (unsigned lane = 0; lane < 4; ++lane) {
+      capture.ps[r][lane] = std::bit_cast<float>(BSwap32(raw_ps[r][lane]));
+    }
+  }
+  for (unsigned r = 0; r < 4; ++r) {
+    for (unsigned lane = 0; lane < 4; ++lane) {
+      capture.vs[r][lane] = std::bit_cast<float>(BSwap32(raw_vs[r][lane]));
+    }
+  }
+  for (unsigned r = 0; r < 3; ++r) {
+    for (unsigned word = 0; word < 6; ++word) {
+      capture.fetch[r][word] = BSwap32(raw_fetch[r][word]);
+    }
+  }
+  for (auto& value : capture.render_states) value = BSwap32(value);
+  capture.color_mask = BSwap32(capture.color_mask);
+  if (ScreenFxCaptureValid(capture)) {
+    g_frame_screen_fx = capture;
+  }
+}
+}  // namespace
+
+FrameScene::ScreenFx GetScreenFxSnapshot() {
+  std::lock_guard<std::mutex> lock(g_screen_fx_mutex);
+  return g_screen_fx;
+}
+
 
 void OnPhotoGrabRequest() {
   g_photo_grab_request_ns.store(
@@ -3146,19 +3261,20 @@ uint32_t Phase2dFlags() {
 
 
 // Guest render thread only: per-object cached debug-path classifier
-// (same pattern as ClassifySplineShader).
-bool IsCasEditorPs(uint8_t* base, uint32_t obj) {
+// (same pattern as ClassifySplineShader). Returns bit 0 = CAS editor PS,
+// bits 1-2 = traffic light family (1 = one, 2 = two).
+uint8_t ClassifyBoundShader(uint8_t* base, uint32_t obj) {
   if (obj < 0x10000) {
-    return false;
+    return 0;
   }
-  static std::unordered_map<uint32_t, bool> cache;
+  static std::unordered_map<uint32_t, uint8_t> cache;
   auto it = cache.find(obj);
   if (it != cache.end()) {
     return it->second;
   }
   char text[97] = {};
   if (!GuestTryCopy(text, base + obj + 0x54, 96)) {
-    return false;  // not cached: unreadable now may be readable later
+    return 0;  // not cached: unreadable now may be readable later
   }
   text[96] = '\0';
   const char* leaf = std::strrchr(text, '\\');
@@ -3167,11 +3283,15 @@ bool IsCasEditorPs(uint8_t* base, uint32_t obj) {
       std::strstr(leaf, "_nis") != nullptr &&
       (std::strncmp(leaf, "cacstamp_", 9) == 0 || std::strncmp(leaf, "cac_", 4) == 0 ||
        std::strncmp(leaf, "defaultcharacter_", 17) == 0);
+  const uint8_t traffic = std::strncmp(leaf, "trafficlight_one_", 17) == 0   ? 1
+                          : std::strncmp(leaf, "trafficlight_two_", 17) == 0 ? 2
+                                                                             : 0;
+  const uint8_t flags = uint8_t((cas ? 1u : 0u) | (traffic << 1));
   if (cache.size() > 4096) {
     cache.clear();
   }
-  cache.emplace(obj, cas);
-  return cas;
+  cache.emplace(obj, flags);
+  return flags;
 }
 
 void OnSetShader(bool pixel, uint32_t obj) {
@@ -3182,7 +3302,10 @@ void OnSetShader(bool pixel, uint32_t obj) {
   // left the heartbeat dead (the *_nisPS debug paths arrive on the other
   // label), which blackholed the startup-flow editor.
   uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
-  if (base != nullptr && IsCasEditorPs(base, obj)) {
+  const uint8_t flags = base != nullptr ? ClassifyBoundShader(base, obj) : 0;
+  (pixel ? g_cur_ps_traffic : g_cur_vs_traffic)
+      .store(uint8_t(flags >> 1), std::memory_order_relaxed);
+  if ((flags & 1u) != 0) {
     g_cas_ps_last_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count(),
@@ -3376,7 +3499,11 @@ void OnSetScissor(uint8_t* base, uint32_t rect_ptr) {
 // c17 (fixed layout for that shader; verified from recorded PS banks;
 // c16/c17 hold the dark ambient/diffuse hair color pair while other
 // registers carry lighting globals). Used as captured.
-void CaptureHairTint(uint8_t* base, DrawItem& item) {
+void CaptureHairTint(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
+  // Shadow-pass hair draws stage no PS constants (see CaptureCharLighting).
+  if (vs_bank != 0 && BankIsOrtho(base, vs_bank)) {
+    return;
+  }
   const uint32_t ps = g_ps_bank.load(std::memory_order_relaxed);
   if (ps == 0) {
     return;
@@ -3407,8 +3534,9 @@ void CaptureHairTint(uint8_t* base, DrawItem& item) {
 //     recolor tints c22 (red mask) / c23 (blue mask).
 //   cac_hair (fam 4): light c4, key c16, ambient c14.w * 0.25, fresnel tint
 //     c17 with power c11.w, exposure c8.z, strand-alpha scale c15.x.
-//   defaulthair (fam 5): light c4, key c15, ambient c14.w * 0.25, fresnel
-//     tint c10 with power c9.z, exposure c8.z, strand-alpha scale c16.x.
+//   defaulthair (fam 5): light c4, key c10, flat ambient c14.w * 0.25,
+//     rim c15, spec c11/c12, fresnel powers c10.w/c9.z, multiplier c9.y,
+//     exposure c8.z, strand-alpha scale c16.x.
 //   vehicle (fam 6, character.livingworld_vehicles): light c9, key c15
 //     (fresnel power in c15.w), FLAT ambient = c19.w * (0.1, 0.175, 0.3)
 //     (same literal as livingworld), exposure c13.z, alpha c20.x (the
@@ -3435,9 +3563,66 @@ void CaptureHairTint(uint8_t* base, DrawItem& item) {
 // color + power, [16] = rim spec color + power, [17] = rim light color +
 // key-spec fresnel power. The spec/rim rows (defaultcharacter: spec c7,
 // rim spec c8, rim c11, fresnel powers c6.w/c5.z; cacstamp: c16/c17/c20,
-// c15.w/c14.z [+ the editor row shift]) exist on fams 1/2 only; [15].w
-// stays 0 when they fail their range gates and the PS terms vanish.
-void CaptureCharLighting(uint8_t* base, DrawItem& item) {
+// c15.w/c14.z [+ the editor row shift]) also carry default-hair spec/rim.
+// Hair uses SH rows0..2 for world-shadow transforms and tintA.w for its floor.
+namespace {
+bool ActiveHallOfMeatShader(uint8_t* base) {
+  const auto is_hom = [&](uint32_t obj) {
+    if (obj < 0x10000) return false;
+    char path[160] = {};
+    if (!GuestTryCopy(path, base + obj + 0x54, sizeof(path) - 1)) return false;
+    // Shader objects may be recycled during streaming; a pointer-only
+    // positive/negative cache would misclassify a reused object.
+    return IsHallOfMeatPixelShader(path);
+  };
+  return is_hom(g_cur_ps_obj.load(std::memory_order_relaxed)) ||
+         is_hom(g_cur_vs_obj.load(std::memory_order_relaxed));
+}
+}  // namespace
+
+bool CaptureHallOfMeatState(uint8_t* base, DrawItem& item) {
+  if (!ActiveHallOfMeatShader(base)) return false;
+  const uint32_t ps = g_ps_bank.load(std::memory_order_relaxed);
+  const uint32_t vs = g_vs_bank.load(std::memory_order_relaxed);
+  if (ps == 0 || vs == 0) return false;
+  uint32_t raw[24];
+  if (!GuestTryCopy(raw, base + ps + 16, 16 * sizeof(uint32_t)) ||
+      !GuestTryCopy(raw + 16, base + vs + 5 * 16, 8 * sizeof(uint32_t))) {
+    return false;
+  }
+  float rows[24];
+  for (unsigned i = 0; i < 24; ++i) {
+    rows[i] = std::bit_cast<float>(BSwap32(raw[i]));
+  }
+  if (!HallOfMeatRowsValid(rows)) return false;
+  const uint32_t dev = g_device.load(std::memory_order_relaxed);
+  if (dev == 0) return false;
+  // The HoM shader samples tf3, not the CAC diffuse slot. Require its own
+  // binding before committing any HoM metadata, including runtime textures
+  // that have no material-channel object.
+  uint32_t fetch[6];
+  if (!GuestTryCopy(fetch, base + dev + 0x480 + 3 * 24, sizeof(fetch))) {
+    return false;
+  }
+  for (unsigned i = 0; i < 6; ++i) fetch[i] = BSwap32(fetch[i]);
+  if (!HallOfMeatFetchValid(fetch)) return false;
+  item.hall_of_meat = true;
+  item.char_family = 0;
+  std::memcpy(item.hom_rows, rows, sizeof(rows));
+  std::memcpy(item.diffuse_fetch, fetch, sizeof(fetch));
+  return true;
+}
+
+void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
+  // Shadow-pass draws never stage character/vehicle PS rows: every
+  // character, hair and vehicle shadowPS has an EMPTY constant table. During
+  // an ortho (CSM caster) draw the PS bank still holds an earlier draw's
+  // constants (typically another car's), which otherwise validated as THIS
+  // item's paint and poisoned the per-instance caches.
+  if (vs_bank != 0 && BankIsOrtho(base, vs_bank)) {
+    return;
+  }
+  if (CaptureHallOfMeatState(base, item)) return;
   if (item.char_family == 0) {
     return;
   }
@@ -3474,7 +3659,7 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
       case 1: light_r = 0; key_r = 6; expo_r = 4; expo_c = 2; break;
       case 2: case 3: case 6: case 7: break;  // defaults above
       case 4: light_r = 4; key_r = 16; expo_r = 8; expo_c = 2; break;
-      case 5: light_r = 4; key_r = 15; expo_r = 8; expo_c = 2; break;
+      case 5: light_r = 4; key_r = 10; expo_r = 8; expo_c = 2; break;
     }
     light_r += plus;
     key_r += plus;
@@ -3621,6 +3806,10 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
     if (item.char_alpha && item.hair_alpha_tex != 0) {
       d[14 * 4 + 2] = 1.0f;
     }
+    // defaultcharacter_light: no shadow receive (see DrawItem::char_noshadow).
+    if (fam == 1 && item.char_noshadow) {
+      d[2 * 4 + 2] = 1.0f;
+    }
   } else if (fam == 3) {
     const float amb = row(19u, 3);
     if (!(amb >= 0.0f && amb < 16.0f)) return;
@@ -3633,6 +3822,40 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
     }
     d[12 * 4 + 3] = 1.0f;
     d[14 * 4 + 0] = std::clamp(row(21u, 0), 0.0f, 1.0f);
+    // livingworld_stamp_defaultPS: material multiplier m_params[0].y (c14.y)
+    // in [0].w, world-shadow floor g_CSMSelfBias.w (c8.w) in [14].z, and the
+    // fam-1/2 rim/spec layout: [15] key spec c16 + power, [16] rim spec c17 +
+    // power, [17] rim light c20 + key fresnel power c15.w, [14].w rim fresnel
+    // power c14.z.
+    const float mult = row(14u, 1);
+    d[3] = mult > 0.25f && mult < 4.0f ? mult : 1.0f;
+    const float floor_w = row(8u, 3);
+    d[14 * 4 + 2] = floor_w >= 0.0f && floor_w <= 1.0f ? floor_w : 0.0f;
+    const float kfres = row(15u, 3);
+    const float rfres = row(14u, 2);
+    float sr[12];
+    bool spec_ok = kfres >= 0.0f && kfres < 512.0f && rfres >= 0.0f && rfres < 512.0f;
+    for (int r = 0; r < 3 && spec_ok; ++r) {
+      const uint32_t src = r == 0 ? 16u : (r == 1 ? 17u : 20u);
+      for (int c = 0; c < 4; ++c) {
+        sr[r * 4 + c] = row(src, uint32_t(c));
+      }
+      for (int c = 0; c < 3; ++c) {
+        spec_ok = spec_ok && sr[r * 4 + c] >= 0.0f && sr[r * 4 + c] < 64.0f;
+      }
+    }
+    spec_ok = spec_ok && sr[3] >= 0.5f && sr[3] < 512.0f && sr[7] >= 0.5f && sr[7] < 512.0f;
+    if (spec_ok) {
+      for (int c = 0; c < 4; ++c) {
+        d[15 * 4 + c] = sr[c];
+        d[16 * 4 + c] = sr[4 + c];
+      }
+      d[17 * 4 + 0] = sr[8];
+      d[17 * 4 + 1] = sr[9];
+      d[17 * 4 + 2] = sr[10];
+      d[17 * 4 + 3] = kfres;
+      d[14 * 4 + 3] = rfres;
+    }
   } else if (fam == 6 || fam == 7) {
     // vehicle.fx body / vehicle_glass.fx windows (row map above). The
     // otherwise-unused SH row 0 carries the phong spec color + power.
@@ -3645,6 +3868,10 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
     for (int c = 0; c < 4; ++c) {
       d[3 * 4 + c] = std::clamp(row(16u, uint32_t(c)), 0.0f, 64.0f);
     }
+    // World-shadow floor g_CSMSelfBias.w (c8.w): vehicle_defaultPS /
+    // vehicle_glass_defaultPS take max(world shadow, c8.w).
+    const float floor_w = row(8u, 3);
+    d[14 * 4 + 2] = floor_w >= 0.0f && floor_w <= 1.0f ? floor_w : 0.0f;
     if (fam == 6) {
       for (int c = 0; c < 3; ++c) {
         d[12 * 4 + c] = std::clamp(row(21u, uint32_t(c)), 0.0f, 4.0f);
@@ -3666,15 +3893,40 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
       d[14 * 4 + 0] = std::clamp(row(20u, 0) * row(18u, 3), 0.0f, 1.0f);
     }
   } else {
-    // Hair: flat ambient scalar + fresnel rim tint, strand-alpha scale.
+    // Hair shares the world-shadow transform but has separate lighting models.
     const float amb = row(14u, 3) * 0.25f;
     d[2 * 4 + 3] = std::clamp(amb, 0.0f, 4.0f);
-    d[3] = std::clamp(row(fam == 4 ? 11u : 9u, fam == 4 ? 3u : 2u), 1.0f, 64.0f);
+    d[3] = std::clamp(row(fam == 4 ? 11u : 9u, fam == 4 ? 3u : 2u), 0.0f, 512.0f);
     const uint32_t fres_r = fam == 4 ? 17u : 10u;
     for (int c = 0; c < 3; ++c) {
       d[13 * 4 + c] = std::clamp(row(fres_r, uint32_t(c)), 0.0f, 8.0f);
     }
     d[13 * 4 + 3] = std::clamp(row(fam == 4 ? 15u : 16u, 0), 0.0f, 4.0f);
+    d[12 * 4 + 3] = std::clamp(row(3u, 3), 0.0f, 1.0f);
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        const float v = row(uint32_t(r), uint32_t(c));
+        if (!std::isfinite(v)) return;
+        d[(3 + r) * 4 + c] = v;
+      }
+    }
+    if (fam == 5) {
+      const float multiplier = row(9u, 1);
+      if (!(multiplier >= 0.0f && multiplier < 16.0f)) return;
+      d[12 * 4] = multiplier;
+      for (int c = 0; c < 4; ++c) {
+        const float ks = row(11u, uint32_t(c));
+        const float rs = row(12u, uint32_t(c));
+        const float rim = row(15u, uint32_t(c));
+        if (!(ks >= 0.0f && ks < 512.0f && rs >= 0.0f && rs < 512.0f &&
+              rim >= 0.0f && rim < 512.0f)) return;
+        d[15 * 4 + c] = ks;
+        d[16 * 4 + c] = rs;
+        d[17 * 4 + c] = rim;
+      }
+      d[17 * 4 + 3] = std::clamp(row(10u, 3), 0.0f, 512.0f);
+      d[14 * 4 + 3] = d[3];
+    }
     d[14 * 4 + 0] = 1.0f;
   }
   d[14 * 4 + 1] = float(fam);
@@ -3704,7 +3956,9 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
   if (g_char_rows_cache.size() > 4096) {
     g_char_rows_cache.clear();
   }
-  std::memcpy(g_char_rows_cache[item.mesh].data(), local, sizeof(local));
+  CharRowsMesh& cm = g_char_rows_cache[item.mesh];
+  std::memcpy(cm.rows.data(), local, sizeof(local));
+  cm.ctx = item.ctx;
 }
 
 // The game's per-entity spawn/streaming fade. LivingWorld presentation
@@ -3906,7 +4160,9 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
     }
     return false;
   }
-  if (item.ropa && palette_base != 0) {
+  const bool hom_shader = ActiveHallOfMeatShader(base);
+  if (hom_shader) palette_base = 7;
+  if (!hom_shader && item.ropa && palette_base != 0) {
     const bool main_pass = palette_base >= 7;
     const uint32_t flag_reg = main_pass ? 7u : 4u;
     const float flag_x = LoadGuestF32(base, bank + (flag_reg * 4) * 4);
@@ -3939,7 +4195,14 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
           LoadGuestF32(base, bank + ((m + 2) * 4 + 2) * 4),
           LoadGuestF32(base, bank + ((m + 2) * 4 + 3) * 4));
     }
-    if (flag_x > 0.0f) {
+    // Sim-inactive is signalled by an EXACT 1.0 in the flag row's x (see
+    // below). While the sim is ACTIVE this register holds a rotation row of
+    // the garment's rigid world, whose x is positive for half the facing
+    // directions; a plain `> 0` test sent those frames down this branch,
+    // which refused them (the torso garment vanished or fell back to last
+    // frame's drape, lagging behind the moving skater).
+    const bool sim_inactive = std::fabs(flag_x - 1.0f) <= 1e-6f;
+    if (sim_inactive) {
       // Sim inactive: the palette sits one register late (c5/c8). The LAYOUT
       // is exact, but the BANK can still be foreign, the same stale-bank
       // hazard the rigid branch below scores against (the flag itself was
@@ -3954,8 +4217,8 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
       // ropa state rescue). The game writes exactly 1.0 into the flag row's
       // x for sim-inactive (observed on every live capture, incl. the
       // (1,junk,junk,junk) NPC variant); a bit-exact 1.0 is the structural
-      // proof that unlocks the relaxed near-camera acceptance; any other
-      // positive x (a bone row of some other layout) keeps the strict gate.
+      // proof that unlocks the relaxed near-camera acceptance; any other x is
+      // an active sim's rotation row and takes the rigid branch below.
       palette_base = RefinePaletteBase(base, bank, main_pass ? 8u : 5u, item,
                                        /*structural_guess=*/flag_x == 1.0f);
       if (palette_base == 0) {
@@ -4066,9 +4329,9 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
         // ident[] w416/w352 telemetry proves or refutes that live.
         skate3::native_entity::ObserveRopaWorld(base, item.ctx, rows);
         if (item.hair) {
-          CaptureHairTint(base, item);
+          CaptureHairTint(base, item, bank);
         }
-        CaptureCharLighting(base, item);
+        CaptureCharLighting(base, item, bank);
         return true;
       }
       // Implausible or off-clip matrix: the bank belongs to another mesh
@@ -4098,7 +4361,7 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
       g_ropa_stale.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-  } else {
+  } else if (!hom_shader) {
     palette_base = RefinePaletteBase(base, bank, palette_base, item);
     if (palette_base == 0) {
       // The bank's palette provably does not skin this mesh into the bank's
@@ -4108,15 +4371,18 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
     }
   }
   constexpr uint32_t kPaletteFloats = 84 * 12;  // c4..c255 = up to 84 bones
-  item.bones.resize(kPaletteFloats);
-  for (uint32_t i = 0; i < kPaletteFloats; ++i) {
+  // The decoded HoM VS declares i_boneArray at c7 for 183 float4 rows:
+  // 61 bones. Later registers are unrelated parameters, not extra bones.
+  const uint32_t palette_floats = hom_shader ? 61u * 12u : kPaletteFloats;
+  item.bones.resize(palette_floats);
+  for (uint32_t i = 0; i < palette_floats; ++i) {
     const float f = LoadGuestF32(base, bank + (palette_base * 4 + i) * 4);
     item.bones[i] = (f > -1e7f && f < 1e7f) ? f : 0.0f;
   }
   if (item.hair) {
-    CaptureHairTint(base, item);
+    CaptureHairTint(base, item, bank);
   }
-  CaptureCharLighting(base, item);
+  CaptureCharLighting(base, item, bank);
   return true;
 }
 
@@ -4325,6 +4591,9 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
       g_recorded_buffers.push_back(std::move(buf));
     }
   }
+  if (!item.pending && !item.skinned && own_draw_last) {
+    CaptureHallOfMeatState(base, item);
+  }
   std::lock_guard<std::mutex> lock(g_palette_mutex);
   // Record shadow-pass submissions per ctx (even refused/pending captures):
   // the game's per-piece caster list = exactly the ctxs it submits through
@@ -4349,7 +4618,8 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
     // (see DrawItem::caster_bank, stale wheel spin in the shadow banks).
     const DrawItem& d = g_frame_dynitems[index];
     g_frame_pending_by_buffers.emplace((uint64_t(d.ib_obj) << 32) | d.vb_obj, index);
-  } else if (g_frame_dynitems[index].char_family != 0 &&
+  } else if ((g_frame_dynitems[index].char_family != 0 ||
+              g_frame_dynitems[index].hall_of_meat) &&
              g_frame_char_refresh.size() < 256) {
     // Character captured at submit-exit: the PS bank there can predate this
     // character's main pass; refresh the lighting rows on its later draws
@@ -4503,6 +4773,10 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
                 uint32_t r7) {
   g_draw_seq.fetch_add(1, std::memory_order_relaxed);
   const uint32_t flags2d = Phase2dFlags();
+  if (flags2d == 0 && SceneEnabled()) CaptureScreenFxState(base);
+  if (func == 0 && flags2d == 0 && ActiveHallOfMeatShader(base)) {
+    g_frame_hom_seen.store(true, std::memory_order_relaxed);
+  }
   if (flags2d != 0) {
     g_draws_2d.fetch_add(1, std::memory_order_relaxed);
   }
@@ -5497,6 +5771,31 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     return;  // palette fixup below matches indexed draws only
   }
   const uint64_t key = (uint64_t(cur_ib) << 32) | cur_vb;
+  // Traffic light lamp rows (FrameScene::traffic_rows): VS c7 = lamp state
+  // (0 dark / 2 lit), PS c3.y = m_params[0].y, PS c2.x = exposure.
+  if (flags2d == 0) {
+    uint8_t family = g_cur_vs_traffic.load(std::memory_order_relaxed);
+    if (family == 0) {
+      family = g_cur_ps_traffic.load(std::memory_order_relaxed);
+    }
+    const uint32_t ps_bank = g_ps_bank.load(std::memory_order_relaxed);
+    if (family != 0 && ps_bank != 0) {
+      float rows[6];
+      for (uint32_t i = 0; i < 4; ++i) {
+        rows[i] = LoadGuestF32(base, bank + (7 * 4 + i) * 4);
+      }
+      rows[4] = LoadGuestF32(base, ps_bank + (3 * 4 + 1) * 4);
+      rows[5] = LoadGuestF32(base, ps_bank + (2 * 4 + 0) * 4);
+      bool sane = rows[4] > 0.0f && rows[4] <= 64.0f && rows[5] > 0.01f && rows[5] < 64.0f;
+      for (int i = 0; i < 4 && sane; ++i) {
+        sane = rows[i] >= 0.0f && rows[i] <= 8.0f;
+      }
+      if (sane) {
+        std::memcpy(g_traffic_rows[family - 1], rows, sizeof(rows));
+        g_traffic_have[family - 1] = true;
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(g_palette_mutex);
   // Record this draw's texture fetch slots 3+4 (lightmap + diffuse on the
   // environment families) for the frame-end streamed-artwork diffuse
@@ -5519,38 +5818,37 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   // draw collapsed all clones onto the LAST instance's rows (the teal-vest
   // twins). Pair draw to instance by the bone palette: the draw's VS bank
   // holds the instance's palette, which matches exactly one item's captured
-  // bones.
+  // bones. The WHOLE first affine (3 rows, 12 floats) must match: row 0 alone
+  // only carries x translation, so two same-model cars parked along z stole
+  // each other's paint.
   auto refresh = g_frame_char_refresh.equal_range(key);
   if (refresh.first != refresh.second) {
     const uint32_t pb = BankPaletteBase(base, bank);
-    float row0[4] = {};
-    if (pb != 0) {
-      for (int i = 0; i < 4; ++i) {
-        row0[i] = LoadGuestF32(base, bank + (pb * 4 + uint32_t(i)) * 4);
-      }
-    }
     for (auto it = refresh.first; it != refresh.second; ++it) {
       if (it->second >= g_frame_dynitems.size()) continue;
       DrawItem& d = g_frame_dynitems[it->second];
       if (d.bones.size() >= 4 && pb != 0) {
-        bool match = true;
-        for (int i = 0; i < 4 && match; ++i) {
-          // The refined palette can sit one register past BankPaletteBase
-          // (cloth/morph layouts); compare against both candidate rows.
-          match = std::fabs(d.bones[size_t(i)] - row0[i]) < 1e-4f;
-        }
-        if (!match) {
-          bool match1 = true;
-          for (int i = 0; i < 4 && match1; ++i) {
-            match1 = std::fabs(d.bones[size_t(i)] -
-                               LoadGuestF32(base, bank + ((pb + 1) * 4 + uint32_t(i)) * 4)) <
-                     1e-4f;
+        const size_t n = std::min<size_t>(12, d.bones.size());
+        // The refined palette can sit one register past BankPaletteBase
+        // (cloth/morph layouts); compare against both candidate homes.
+        const auto matches_at = [&](uint32_t reg) {
+          for (size_t i = 0; i < n; ++i) {
+            const float v = LoadGuestF32(base, bank + (reg * 4 + uint32_t(i)) * 4);
+            if (!(std::fabs(d.bones[i] - v) < 1e-4f)) {
+              return false;
+            }
           }
-          match = match1;
-        }
-        if (!match) continue;
+          return true;
+        };
+        if (!matches_at(pb) && !matches_at(pb + 1)) continue;
       }
-      CaptureCharLighting(base, d);
+      if (d.skinned && ActiveHallOfMeatShader(base)) {
+        // A generic pre-pass can publish first. Refresh the verified HoM
+        // draw's own c7/61-bone palette as well as its per-draw color.
+        CaptureSkinnedState(base, bank, 7, d);
+      } else {
+        CaptureCharLighting(base, d, bank);
+      }
     }
   }
   auto range = g_frame_pending_by_buffers.equal_range(key);
@@ -5638,6 +5936,78 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     }
     caster_refresh = true;
   }
+  // Skinned clone disambiguation: same-mesh skinned instances (traffic cars
+  // of one model, a taxi and the sedans sharing its body, pedestrians) share
+  // these buffers, and FIFO pairing breaks whenever the game submits an
+  // instance but culls its draw in this pass (e.g. leaving the view): the
+  // next same-model car's draw otherwise pairs with the waiting car, copying
+  // its pose and paint. Pair by identity via the instance's bone-0 position
+  // (LW sim-tick palette first, else recent cached pose).
+  if (!caster_refresh && oldest->second < g_frame_dynitems.size() &&
+      g_frame_dynitems[oldest->second].skinned) {
+    const uint32_t pb_id = BankPaletteBase(base, bank);
+    if (pb_id != 0) {
+      float nt[2][3];
+      for (uint32_t h = 0; h < 2; ++h) {
+        for (uint32_t r = 0; r < 3; ++r) {
+          nt[h][r] = LoadGuestF32(base, bank + ((pb_id + h + r) * 4 + 3) * 4);
+        }
+      }
+      auto best = range.second;
+      auto first_unknown = range.second;
+      float best_d2 = 1e30f;
+      bool any_known_lw = false;
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second >= g_frame_dynitems.size()) {
+          continue;
+        }
+        const DrawItem& c = g_frame_dynitems[it->second];
+        if (!c.pending || !c.skinned) {
+          continue;
+        }
+        float ex[3];
+        float bound2 = 4.0f;  // 2 m: one sim tick of travel at any car speed
+        bool known = skate3::native_lw::LookupLwBone0(c.ctx, ex);
+        any_known_lw = any_known_lw || known;
+        if (!known && c.ctx != 0) {
+          const auto bit = g_bones_cache_ctx.find(c.ctx);
+          if (bit != g_bones_cache_ctx.end() && bit->second.bones.size() >= 12 &&
+              g_guest_frame - bit->second.frame <= 3) {
+            ex[0] = bit->second.bones[3];
+            ex[1] = bit->second.bones[7];
+            ex[2] = bit->second.bones[11];
+            bound2 = 9.0f;  // up to a few frames old
+            known = true;
+          }
+        }
+        if (!known) {
+          if (first_unknown == range.second || it->second < first_unknown->second) {
+            first_unknown = it;
+          }
+          continue;
+        }
+        for (int h = 0; h < 2; ++h) {
+          const float dx = nt[h][0] - ex[0];
+          const float dy = nt[h][1] - ex[1];
+          const float dz = nt[h][2] - ex[2];
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bound2 && d2 < best_d2) {
+            best_d2 = d2;
+            best = it;
+          }
+        }
+      }
+      if (best != range.second) {
+        oldest = best;
+      } else if (first_unknown != range.second) {
+        oldest = first_unknown;
+      } else if (any_known_lw) {
+        // A living-world vehicle's exact tick position matched none: the car
+        // this draw belongs to was not submitted (the taxi-leaving-view case).
+        return;
+      }
+    }
+  }
   // Rigid clone disambiguation: same-mesh piece clones share these buffers,
   // and under batched dispatch (park-editor venues: every capture defers,
   // 100+ pending rigids per frame) the FIFO capture order is NOT the draw
@@ -5708,7 +6078,7 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     probe.pending = false;
     probe.dbg_src = 2;
     d = std::move(probe);
-    if (d.char_family != 0 && g_frame_char_refresh.size() < 256) {
+    if ((d.char_family != 0 || d.hall_of_meat) && g_frame_char_refresh.size() < 256) {
       g_frame_char_refresh.emplace(key, oldest->second);
     }
     if (!d.caster_bank) {
@@ -5766,7 +6136,8 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   }
   d.pending = false;
   d.dbg_src = 2;
-  if (d.char_family != 0 && g_frame_char_refresh.size() < 256) {
+  if (!d.skinned) CaptureHallOfMeatState(base, d);
+  if ((d.char_family != 0 || d.hall_of_meat) && g_frame_char_refresh.size() < 256) {
     g_frame_char_refresh.emplace(key, oldest->second);
   }
   if (!d.caster_bank) {
@@ -6261,6 +6632,34 @@ bool UpdateFreecam(FrameScene& scene, const float cam_view[16], double now) {
   } else {
     fc.mouse_anchored = false;
   }
+#else
+  // Cross-platform host input capture (see skate3_freecam_input.h). The raw
+  // GetAsyncKeyState path only exists on Windows; every other platform sources
+  // continuous key state + right-drag mouse deltas from the app's window event
+  // mirror, captured on the UI thread and drained here on the guest thread.
+  // VirtualKey values are identical to the Win32 VK_* codes above.
+  using rex::ui::VirtualKey;
+  const auto down = [](VirtualKey vk) { return freecam_input::IsKeyDown(vk); };
+  mv_f = (down(VirtualKey::kW) ? 1.0 : 0.0) - (down(VirtualKey::kS) ? 1.0 : 0.0);
+  mv_r = (down(VirtualKey::kD) ? 1.0 : 0.0) - (down(VirtualKey::kA) ? 1.0 : 0.0);
+  mv_u = ((down(VirtualKey::kE) || down(VirtualKey::kSpace)) ? 1.0 : 0.0) -
+         ((down(VirtualKey::kQ) || down(VirtualKey::kC)) ? 1.0 : 0.0);
+  lk_yaw = (down(VirtualKey::kRight) ? 1.0 : 0.0) -
+           (down(VirtualKey::kLeft) ? 1.0 : 0.0);
+  lk_pitch = (down(VirtualKey::kUp) ? 1.0 : 0.0) -
+             (down(VirtualKey::kDown) ? 1.0 : 0.0);
+  zoom_dir = (down(VirtualKey::kZ) ? 1.0 : 0.0) -
+             (down(VirtualKey::kX) ? 1.0 : 0.0);
+  if (down(VirtualKey::kShift)) {
+    speed_mult = 4.0;
+  } else if (down(VirtualKey::kControl)) {
+    speed_mult = 0.2;
+  }
+  int32_t mdx = 0, mdy = 0;
+  freecam_input::DrainMouseDelta(mdx, mdy);
+  constexpr double kRadPerPixel = 0.0022;  // ~0.13 deg per pixel
+  mouse_yaw = mdx * kRadPerPixel;
+  mouse_pitch = -mdy * kRadPerPixel;
 #endif
 
   // Look: arrow keys drive a smoothed angular velocity (cinematic ease-in/
@@ -8311,6 +8710,12 @@ void WidenPublishedCamera(FrameScene& scene, OutputClipScale scale) {
 
 void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   if (!SceneEnabled()) {
+    // F5 can disable native rendering between capture and publication.
+    // Re-enabling must wait for a new draw rather than replay an old lens effect.
+    g_frame_screen_fx = {};
+    std::lock_guard<std::mutex> lock(g_screen_fx_mutex);
+    g_screen_fx = {};
+    g_screen_fx.generation = g_guest_frame;
     return;
   }
   // The frame-end walks below chase captured pointers whose ranges world
@@ -8322,6 +8727,13 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   // guest base from the very first natively rendered boot frame.
   g_guest_base.store(base, std::memory_order_relaxed);
   ++g_guest_frame;  // paces the world-item cache revalidation
+  // Screen effects advance even when this frame has no perspective view
+  // or no world items. A held world scene must not retain an expired lens effect.
+  const auto screen_fx = TakeScreenFxCapture(g_frame_screen_fx, g_guest_frame);
+  {
+    std::lock_guard<std::mutex> lock(g_screen_fx_mutex);
+    g_screen_fx = screen_fx;
+  }
   // Perf telemetry: guest frame interval + this frame's capture-hook cost.
   static PerfClock::time_point s_last_frame_tp{};
   // Previous frame's phase costs, for the slow-frame attribution below (a
@@ -8427,6 +8839,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   // frame) would desynchronize the indices stored in the records.
   std::vector<DrawItem> dynitems;
   std::unordered_set<uint32_t> ortho_ctx;
+  const bool hom_active_frame =
+      g_frame_hom_seen.exchange(false, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(g_palette_mutex);
     dynitems.swap(g_frame_dynitems);
@@ -8579,7 +8993,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         // one-frame-missing hat.
         if (cand.ropa) {
           pending_ropa_by_mesh.try_emplace(cand.mesh, &cand);
-        } else if (cand.skinned && cand.ctx != 0 && cand.char_family != 0) {
+        } else if (cand.skinned && cand.ctx != 0 &&
+                   (cand.char_family != 0 || cand.hall_of_meat)) {
           pending_skinned_by_ctx.try_emplace(cand.ctx, &cand);
         } else if (!cand.skinned && !cand.cloth_quads && cand.ctx != 0) {
           pending_rigid_by_ctx.try_emplace(cand.ctx, &cand);
@@ -8605,6 +9020,10 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         // "prefer main pass" replacement published that partial list and
         // near vehicles went invisible).
         DrawItem& cur = scene.items[slot->second];
+        // Preserve a verified main-view HoM state even if a later generic
+        // pass wins the geometry arbitration below.
+        DrawItem hom_state;
+        if (cur.hall_of_meat && !cur.caster_bank) hom_state = cur;
         const bool fresher = !cand.caster_bank && cur.caster_bank;
         const bool staler = cand.caster_bank && !cur.caster_bank;
         const bool fuller = total_indices(cand) > total_indices(cur);
@@ -8619,8 +9038,13 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         // visible successor of the invisible-torso bug once the near-camera
         // acceptance landed. The mode equality check is what prevents the
         // ribbon, not the ropa flag.
+        const bool hom_buffers_match = cand.vb_obj == cur.vb_obj &&
+                                       cand.ib_obj == cur.ib_obj &&
+                                       cand.stride == cur.stride;
         const bool graftable = cand.skinned == cur.skinned &&
-                               cand.ropa == cur.ropa && cand.mesh == cur.mesh;
+                               cand.ropa == cur.ropa && cand.mesh == cur.mesh &&
+                               (!(cand.hall_of_meat || cur.hall_of_meat) ||
+                                hom_buffers_match);
         if (fresher && fuller) {
           cur = cand;
         } else if (fresher && graftable) {
@@ -8628,6 +9052,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
           // fuller geometry (same mesh and buffers, lists differ only in
           // which islands each pass kept).
           cur.bones = cand.bones;
+          cur.hall_of_meat = cand.hall_of_meat;
+          std::memcpy(cur.hom_rows, cand.hom_rows, sizeof(cur.hom_rows));
+          if (cur.hall_of_meat) {
+            std::memcpy(cur.diffuse_fetch, cand.diffuse_fetch, sizeof(cur.diffuse_fetch));
+          }
           std::memcpy(cur.world, cand.world, sizeof(cur.world));
           std::memcpy(cur.char_rows, cand.char_rows, sizeof(cur.char_rows));
           std::memcpy(cur.tint, cand.tint, sizeof(cur.tint));
@@ -8638,6 +9067,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
           const DrawItem state = cur;
           cur = cand;
           cur.bones = state.bones;
+          cur.hall_of_meat = state.hall_of_meat;
+          std::memcpy(cur.hom_rows, state.hom_rows, sizeof(cur.hom_rows));
+          if (cur.hall_of_meat) {
+            std::memcpy(cur.diffuse_fetch, state.diffuse_fetch, sizeof(cur.diffuse_fetch));
+          }
           std::memcpy(cur.world, state.world, sizeof(cur.world));
           std::memcpy(cur.char_rows, state.char_rows, sizeof(cur.char_rows));
           std::memcpy(cur.tint, state.tint, sizeof(cur.tint));
@@ -8646,6 +9080,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
           cur = cand;  // same pass class: fullest wins, as before
         } else if (staler && fuller) {
           cur = cand;  // ungraftable (ropa): pre-arbitration fullest-wins
+        }
+        // Equal-size perspective captures need this too: otherwise the
+        // first generic pre-pass wins and hides the later HoM shader state.
+        if (!GraftHallOfMeatState(cur, cand)) {
+          GraftHallOfMeatState(cur, hom_state);
         }
       }
       continue;
@@ -8836,7 +9275,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     // keyed by ctx: no pub_count gate needed, the key IS the instance.
     for (const DrawItem& item : scene.items) {
       if (!item.skinned || item.bones.empty() || item.caster_bank ||
-          item.ctx == 0 || item.char_family == 0 || item.ropa ||
+          item.ctx == 0 || (item.char_family == 0 && !item.hall_of_meat) ||
+          item.ropa ||
           item.draws.empty()) {
         continue;
       }
@@ -9124,10 +9564,21 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         continue;
       }
       const auto cit = g_char_rows_cache.find(item.mesh);
-      if (cit != g_char_rows_cache.end()) {
-        std::memcpy(item.char_rows, cit->second.data(), sizeof(item.char_rows));
-        g_char_rows_reused.fetch_add(1, std::memory_order_relaxed);
+      if (cit == g_char_rows_cache.end()) {
+        continue;
       }
+      // Pedestrians (stamp tints) and vehicles (paint, glass tint) carry
+      // PER-INSTANCE rows: a model shared by many cars holds whichever car
+      // last validated, and a single instance only means one is visible THIS
+      // frame. Those families take the entry only when it is their own.
+      const bool per_instance_rows = item.char_family == 3 ||
+                                     item.char_family == 6 ||
+                                     item.char_family == 7;
+      if (per_instance_rows && cit->second.ctx != item.ctx) {
+        continue;
+      }
+      std::memcpy(item.char_rows, cit->second.rows.data(), sizeof(item.char_rows));
+      g_char_rows_reused.fetch_add(1, std::memory_order_relaxed);
     }
   }
   // Publish-gap telemetry and fill ("skater flickered invisible for a
@@ -9195,6 +9646,10 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
     if (REXCVAR_GET(skate3_native_render_scene_dyn_gap_fill)) {
       for (auto& [mesh, t] : s_last_pub) {
+        if (t.item.hall_of_meat && !hom_active_frame) {
+          t.frame = 0;
+          continue;
+        }
         if (t.frame == 0 || t.frame == s_pub_frame) {
           continue;  // published this frame (or placeholder)
         }
@@ -10096,13 +10551,25 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     std::memcpy(scene.scroll_rows, g_scroll_rows, sizeof(scene.scroll_rows));
     scene.scroll_valid = true;
   }
+  // Traffic lamp rows persist between captures: the state is global and the
+  // lamps are only drawn when the game draws them (which recaptures it).
+  for (int k = 0; k < 2; ++k) {
+    if (g_traffic_have[k]) {
+      std::memcpy(scene.traffic_rows[k], g_traffic_rows[k],
+                  sizeof(scene.traffic_rows[k]));
+      scene.traffic_valid[k] = true;
+    }
+  }
   if (g_shadow_have) {
     std::memcpy(scene.shadow_rows, g_shadow_rows, sizeof(g_shadow_rows));
     scene.shadow_valid = true;
+    scene.shadow_capture_frame = g_shadow_rows_frame;
+    scene.shadow_age =
+        g_guest_frame >= g_shadow_rows_frame ? g_guest_frame - g_shadow_rows_frame : 0;
     // Same freshness pattern as the char CSM biases below: outdoor scenes
     // re-capture every frame, so anything past a couple of seconds means the
     // current venue's environment shader never produces a sane bank.
-    scene.shadow_fresh = g_guest_frame - g_shadow_rows_frame <= 120;
+    scene.shadow_fresh = scene.shadow_age <= 120;
   }
   // Character CSM receive biases (see the header comment): frame-coherent,
   // served while fresh enough that a few capture-less frames don't flap the

@@ -2,6 +2,7 @@
 
 #include "skate3_demo_path.h"
 #include "skate3_fov.h"
+#include "skate3_freecam_input.h"
 #include "skate3_iso_installer.h"
 #include "skate3_native_render.h"
 #include "skate3_native_scene.h"
@@ -93,6 +94,9 @@ REXCVAR_DEFINE_STRING(skate3_dlc_root, "", "Skate 3",
                       "Directory containing Skate 3 DLC package files");
 REXCVAR_DEFINE_BOOL(skate3_auto_install_dlc, true, "Skate 3",
                     "Install DLC package files found in configured DLC folders");
+REXCVAR_DEFINE_STRING(skate3_prepare_iso, "", "Skate 3",
+                      "Install the game files from this Xbox 360 ISO without opening a window, "
+                      "print progress lines, then exit");
 REXCVAR_DEFINE_BOOL(skate3_match_display, false, "Skate 3",
                     "Match the display aspect: the native renderer draws the world at the "
                     "host display aspect, wider (Hor+) or taller (Vert+) than 16:9 "
@@ -589,6 +593,12 @@ Skate3BaseApp::~Skate3BaseApp() = default;
 
 void Skate3BaseApp::OnConfigurePaths(rex::PathConfig& paths) {
   ConfigureSkate3UserPaths(paths, user_settings_path_, profiles_path_);
+  {
+    const std::string prepare_iso = REXCVAR_GET(skate3_prepare_iso);
+    if (!prepare_iso.empty()) {
+      std::exit(skate3::RunIsoPrepare(prepare_iso, ResolveRuntimeGameDataRoot(paths)));
+    }
+  }
   config_path_ = paths.config_path;
   LoadAndNormalizeSimpleSettings(user_settings_path_, config_path_);
   Skate3InitializeFieldOfViewOverride();
@@ -817,6 +827,13 @@ void Skate3BaseApp::OnPostSetup() {
   skate3::shader_disasm::RunIfRequested();
   ApplySelectedProfileToRuntime();
   ApplyGameplayCursorMode();
+  // The drone/free-fly cam sources its keyboard/mouse from the app's window
+  // event mirror on every platform (the raw GetAsyncKeyState path in
+  // UpdateFreecam is Windows-only). Independent of the MnK controller-emulation
+  // driver so mnk_mode doesn't have to be enabled to fly.
+  if (window()) {
+    skate3::freecam_input::Register(window());
+  }
 
   if (auto* input_system = static_cast<rex::input::InputSystem*>(runtime()->input_system())) {
     input_system->SetActiveCallback([this]() {
@@ -883,6 +900,9 @@ void Skate3BaseApp::OnPostSetup() {
 }
 
 void Skate3BaseApp::OnShutdown() {
+  if (window()) {
+    skate3::freecam_input::Unregister(window());
+  }
   rex::ui::UnregisterBind("bind_skate3_menu");
   rex::ui::UnregisterBind("bind_skate3_menu_alt");
   rex::ui::UnregisterBind("bind_skate3_save_draw_fingerprints");
