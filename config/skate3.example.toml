@@ -16,12 +16,13 @@ mnk_mode = false
 mnk_capture_mouse = false
 
 fullscreen = true
-# Ultrawide (native renderer): true widescreen rendering at the host display
-# aspect, derived from the fullscreen monitor on Windows or from an explicit
+# Match display (native renderer): draw the world at the host display
+# aspect, wider (Hor+) or taller (Vert+) than 16:9. The aspect is derived
+# from the fullscreen monitor on Windows or from an explicit
 # window_width/window_height pair. The emulated renderer presents 16:9
-# pillarboxed. skate3_ultrawide_target_aspect (default 0 = derive at boot)
-# pins the aspect explicitly.
-skate3_ultrawide = false
+# boxed. skate3_display_aspect (1.0 to 8.0, default 0 = derive at boot)
+# pins the aspect explicitly; Linux fullscreen needs it set.
+skate3_match_display = false
 skate3_field_of_view = 60.0
 # window_width = 3440
 # window_height = 1440
