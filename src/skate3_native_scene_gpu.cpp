@@ -80,6 +80,7 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_dynobj_v2);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_entity_fade);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_fmv_native);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_fmv_yield);
+REXCVAR_DECLARE(int32_t, skate3_native_render_scene_fmv_yield_max_ms);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_hdr);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_hdr_packed);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_lightmaps);
@@ -5762,7 +5763,12 @@ bool YieldForMovie() {
   const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              PerfClock::now().time_since_epoch())
                              .count();
-  const bool active = now_ns - last_ns < 500'000'000;
+  // Decode callbacks may be roughly half a second apart on Android when the
+  // device is compiling pipelines or under thermal load. The old 500 ms
+  // freshness window repeatedly declared the same movie ended between two
+  // valid callbacks on Retroid, AYN and Samsung devices.
+  constexpr int64_t kDecoderHoldNs = 1'500'000'000;
+  const bool active = now_ns - last_ns < kDecoderHoldNs;
   // LAST-RESORT gating: yielding INSTANTLY at video start presented the
   // emulated framebuffer, which under draw suppression still holds a stale
   // frame: the flash of the PREVIOUS video at every video boundary
@@ -5774,10 +5780,47 @@ bool YieldForMovie() {
   // plane decode failure) still reaches the emulated yield after the
   // grace window.
   static int64_t s_fresh_since = -1;
+  static bool s_yielding = false;
+  static bool s_yield_timed_out = false;
+  static int64_t s_yield_started_ns = -1;
   if (!active) {
     s_fresh_since = -1;
+    s_yield_timed_out = false;
+    s_yield_started_ns = -1;
+    if (s_yielding) {
+      s_yielding = false;
+      REXLOG_INFO("native-scene: FMV ended - native output resumes");
+    }
+    return false;
   } else if (s_fresh_since < 0) {
     s_fresh_since = now_ns;
+  }
+  if (s_yield_timed_out) {
+    return false;
+  }
+  // Once fallback presentation begins, RenderScene intentionally returns
+  // before replaying its 2D list. That means g_movie_quad_last_ns cannot be
+  // refreshed while yielded. Re-evaluating quad freshness every frame made
+  // the yield cancel itself after 500 ms, render one native frame, see the
+  // quad again, and yield again forever. Latch the fallback for the decoder
+  // session. Android also applies a generous hard bound: several firmware
+  // audio stacks pace the decoder heartbeat even after useful movie output
+  // has stopped, and an unbounded latch then presents black forever.
+  if (s_yielding) {
+    const int32_t max_ms =
+        REXCVAR_GET(skate3_native_render_scene_fmv_yield_max_ms);
+    if (max_ms > 0 && s_yield_started_ns >= 0 &&
+        now_ns - s_yield_started_ns >= int64_t(max_ms) * 1'000'000) {
+      s_yielding = false;
+      s_yield_timed_out = true;
+      s_yield_started_ns = -1;
+      REXLOG_WARN(
+          "native-scene: FMV fallback exceeded {} ms - resuming native "
+          "output until this decoder session ends",
+          max_ms);
+      return false;
+    }
+    return true;
   }
   const int64_t native_ns = g_movie_native_last_ns.load(std::memory_order_relaxed);
   // Yield only for a video that is ON SCREEN and NOT being served:
@@ -5792,20 +5835,16 @@ bool YieldForMovie() {
   //     starting; a skip tail (<= ~600 ms) never can.
   const int64_t quad_ns = g_movie_quad_last_ns.load(std::memory_order_relaxed);
   const bool quad_recent = quad_ns >= 0 && now_ns - quad_ns < 500'000'000;
-  const bool yield = active && now_ns - s_fresh_since >= 400'000'000 && quad_recent &&
+  const bool yield = now_ns - s_fresh_since >= 400'000'000 && quad_recent &&
                      (native_ns < 0 || last_ns - native_ns > 1'000'000'000);
-  static bool s_active = false;
-  if (yield != s_active) {
-    s_active = yield;
-    if (yield) {
-      REXLOG_INFO(
-          "native-scene: FMV playing - yielding to emulated output "
-          "(MovieDecoder heartbeat; substitution did not engage)");
-    } else {
-      REXLOG_INFO("native-scene: FMV ended - native output resumes");
-    }
+  if (yield) {
+    s_yielding = true;
+    s_yield_started_ns = now_ns;
+    REXLOG_INFO(
+        "native-scene: FMV playing - yielding to emulated output "
+        "(decoder-session latch with safety timeout)");
   }
-  return yield;
+  return s_yielding;
 }
 
 }  // namespace
